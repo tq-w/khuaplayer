@@ -9,6 +9,7 @@ final class PlayerView: NSView {
     var onMouseDown: ((NSEvent) -> Void)?
 
     var onMouseUp: ((NSEvent) -> Void)?
+    var makeContextMenu: (() -> NSMenu?)?
     var onKeyDown: ((NSEvent) -> Void)?
     var onKeyUp: ((NSEvent) -> Void)?
 
@@ -50,13 +51,18 @@ final class PlayerView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onMouseDown?(event)
-        if event.clickCount == 2 {
+        if event.clickCount == 2, !event.modifierFlags.contains(.control),
+           window?.contentLayoutRect.contains(event.locationInWindow) == true {
             onDoubleClick?()
         }
     }
 
     override func mouseUp(with event: NSEvent) {
         onMouseUp?(event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        makeContextMenu?() ?? super.menu(for: event)
     }
 
     override func keyDown(with event: NSEvent) {

@@ -33,7 +33,10 @@ final class WelcomeView: NSView {
     private let leftPanel = NSView()
     private let textureView = NSImageView()
     private var rightRows: [NSView] = []
-    private var entries: [RecentPlay] = []
+    private(set) var entries: [RecentPlay] = []
+    private static let recentProbeQueue = DispatchQueue(label: "app.khuaplayer.welcome-recents", qos: .utility)
+    private var recentProbeInFlight = false
+    private var reloadAfterProbe = false
     private var emptyListLabel: NSTextField?
     private var textureGeneration = 0
 
@@ -80,7 +83,9 @@ final class WelcomeView: NSView {
         nameLabel.textColor = NSColor(white: 1, alpha: 0.95)
         leftPanel.addSubview(nameLabel)
 
-        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        let short = spVersionLabel
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            ?? "1.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
         versionLabel.stringValue = String(format: L("welcome.versionFmt"), "\(short) (\(build))")
         versionLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
@@ -214,7 +219,28 @@ final class WelcomeView: NSView {
     }()
 
     func reload() {
-        entries = RecentPlays.load()
+        guard !recentProbeInFlight else {
+            reloadAfterProbe = true
+            return
+        }
+        recentProbeInFlight = true
+        Self.recentProbeQueue.async { [weak self] in
+            let entries = RecentPlays.loadVisibleOnWelcome()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.recentProbeInFlight = false
+                if self.reloadAfterProbe {
+                    self.reloadAfterProbe = false
+                    self.reload()
+                } else if self.entries != entries || self.headerLabel.superview == nil {
+                    self.renderRecentEntries(entries)
+                }
+            }
+        }
+    }
+
+    private func renderRecentEntries(_ entries: [RecentPlay]) {
+        self.entries = entries
         rightRows.forEach { $0.removeFromSuperview() }
         rightRows.removeAll()
         emptyListLabel?.removeFromSuperview()
@@ -583,7 +609,7 @@ final class WelcomeOpenButton: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor(white: 1, alpha: 0.09).cgColor
         layer?.cornerRadius = 7
-        label.stringValue = L("welcome.openVideo")
+        label.stringValue = L("welcome.openMedia")
         label.font = .systemFont(ofSize: 12.5)
         label.textColor = NSColor(white: 1, alpha: 0.88)
         addSubview(label)

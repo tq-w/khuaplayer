@@ -1,5 +1,59 @@
 import AppKit
 
+final class PlayerWindow: NSWindow {
+    var isFullscreenTransitioning = false
+    var prepareForWindowTransition: (() -> Void)?
+    var didZoom: (() -> Void)?
+    private var frameBeforeFill: NSRect?
+
+    var isFilled: Bool {
+        guard !styleMask.contains(.fullScreen), let screen else { return false }
+        return frame.integral == screen.visibleFrame.integral
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53, styleMask.contains(.fullScreen),
+           !event.isARepeat, attachedSheet == nil {
+            toggleFullScreen(nil)
+            return
+        }
+        if event.type == .leftMouseDown, event.clickCount == 2,
+           !event.modifierFlags.contains(.control), styleMask.contains(.resizable),
+           !styleMask.contains(.fullScreen), isInTitleBar(event.locationInWindow) {
+            zoom(nil)
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    private func isInTitleBar(_ point: NSPoint) -> Bool {
+        guard let contentView, point.y >= contentLayoutRect.maxY,
+              contentView.bounds.contains(contentView.convert(point, from: nil)) else { return false }
+        // The traffic-light buttons retain AppKit's native actions.
+        return ![ButtonType.closeButton, .miniaturizeButton, .zoomButton].contains { type in
+            guard let button = standardWindowButton(type), !button.isHidden else { return false }
+            return button.bounds.contains(button.convert(point, from: nil))
+        }
+    }
+
+    override func zoom(_ sender: Any?) {
+        guard !isFullscreenTransitioning, !styleMask.contains(.fullScreen), let screen else { return }
+        prepareForWindowTransition?()
+        let target: NSRect
+        if isFilled {
+            guard let frameBeforeFill else { return }
+            target = frameBeforeFill
+            self.frameBeforeFill = nil
+        } else {
+            frameBeforeFill = frame
+            target = screen.visibleFrame
+        }
+        spClearContentAspectConstraint()
+        setFrame(target, display: true)
+        didZoom?()
+    }
+}
+
 final class PlayerWindowController: NSWindowController, NSWindowDelegate {
     private let playerVC: PlayerViewController
     var playerViewController: PlayerViewController { playerVC }
@@ -8,6 +62,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
     // and Dock reopens return to this size; opening media lets
     // resizeWindowToVideoAspect choose a larger width within the screen bounds.
     static let defaultContentSize = WelcomeView.contentSize
+    static let minimumWindowSize = NSSize(width: 480, height: 270)
 
     static func mediaContentSize(on screen: NSScreen?) -> NSSize {
         let vis = (screen ?? NSScreen.main)?.visibleFrame.size ?? .zero
@@ -23,7 +78,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
 
         playerVC = PlayerViewController(deferCoreCreation: deferCore,
                                         contentSize: contentSize)
-        let window = NSWindow(
+        let window = PlayerWindow(
             contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -45,12 +100,14 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         // to avoid loading the localization catalog before the first window appears.
         // A media filename replaces it on open; idle states use L("app.displayName").
         window.title = "Khua"
-        window.minSize = NSSize(width: 480, height: 270)
+        window.minSize = Self.minimumWindowSize
         window.isReleasedWhenClosed = false
 
         window.isRestorable = false
         spLaunchMark("窗口属性已设")
         super.init(window: window)
+        window.prepareForWindowTransition = { [weak playerVC] in playerVC?.prepareForWindowTransition() }
+        window.didZoom = { [weak playerVC] in playerVC?.windowDidZoom() }
         window.contentViewController = playerVC
         spLaunchMark("contentVC 已挂（含 loadView）")
         window.delegate = self
@@ -64,12 +121,56 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
     // the conservative single-window behavior of stopping and showing welcome.
     var onWillClose: (@MainActor (PlayerWindowController) -> Void)?
 
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        beginFullscreenTransition(notification)
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        beginFullscreenTransition(notification)
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        if let window = notification.object as? PlayerWindow { endFullscreenTransition(window) }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        if let window = notification.object as? PlayerWindow { endFullscreenTransition(window) }
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        if let window = window as? PlayerWindow { endFullscreenTransition(window) }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        if let window = window as? PlayerWindow { endFullscreenTransition(window) }
+    }
+
+    private func beginFullscreenTransition(_ notification: Notification) {
+        guard let window = notification.object as? PlayerWindow else { return }
+        window.isFullscreenTransitioning = true
+        if spDebugEnabled { NSLog("[UI] %@", notification.name.rawValue) }
+        playerVC.windowWillChangeFullscreen()
+    }
+
+    private func endFullscreenTransition(_ window: PlayerWindow) {
+        window.isFullscreenTransitioning = false
+        if spDebugEnabled { NSLog("[UI] Fullscreen transition finished: %d", window.styleMask.contains(.fullScreen)) }
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, !window.isFullscreenTransitioning else { return }
+            self.playerVC.windowDidChangeFullscreen()
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         if let onWillClose {
             onWillClose(self)
         } else {
             playerVC.handleWindowClose()
         }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        playerVC.rememberResizedVideoWindow()
     }
 
     func open(url: URL) {
@@ -120,6 +221,15 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
 }
 
 extension NSWindow {
+
+    func spClearContentAspectConstraint() {
+        // Unit resize increments clear the aspect constraint. Assigning a zero
+        // aspect ratio can leave zero increments in AppKit's fullscreen restore.
+        let unit = NSSize(width: 1, height: 1)
+        if contentAspectRatio != .zero || contentResizeIncrements != unit {
+            contentResizeIncrements = unit
+        }
+    }
 
     func spSetContentSizeKeepingCenter(_ size: NSSize) {
         let before = frame

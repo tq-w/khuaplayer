@@ -2,25 +2,45 @@
 
 # Khua Player
 
-Khua Player is a lightweight, native video player built for modern macOS and Apple silicon.
+**Fork version `0.7.0-tq-w-fork`** · Apple silicon · macOS 14 or later
 
-Get smoother motion with frame interpolation, generate and translate subtitles on your Mac,
-and keep watching the playable parts of damaged or unfinished files.
+This fork starts from [Khua Player 0.7.0](https://github.com/nake13/khuaplayer/tree/v0.7.0),
+a native macOS video player. It adds playlist controls, more predictable window
+behavior, and precise timeline clicks while keeping Khua's native interface.
 
-Designed from the ground up for fast, responsive, and efficient playback.
+[Build this fork from source](#build-from-source) ·
+[Upstream project](https://github.com/nake13/khuaplayer) ·
+[Official Khua download](https://khua.app/download)
 
-[**Download for macOS**](https://khua.app/download) ·
-[Website](https://khua.app) ·
-[Release history](https://khua.app/releases) ·
-[Build from source](#build-from-source)
+## Changes in this fork
 
-Apple silicon · macOS 14 or later · Open source
+- **Folder playlists.** Open a video or a folder from the welcome screen. The
+  player can build a playlist from the folder and show it to the right of the
+  video. Choose **Auto-advance** from the video's context menu to play through
+  the list. Playback stops after the final item.
+- **Previous and next controls.** Use the buttons next to Play/Pause or press
+  **Up** and **Down**. Navigation stops at the first and last items.
+- **Two playlist views.** Switch between a compact file list and a wider list
+  with video thumbnails. The sidebar uses native macOS controls, keeps its
+  scroll position when you choose an item or switch views, and expands or
+  collapses with an eased animation. When screen space allows, the window
+  grows to preserve the video area.
+- **Video rotation.** Right-click the video to rotate it from the context menu.
+- **Window controls.** Double-click the video to pause or resume. Double-click
+  the title bar to fill the usable desktop area or restore the previous window.
+  Use a full-screen button to enter full screen, then use the exit button or
+  **Esc** to return. The fork also fixes a window-sizing error that could
+  interrupt full-screen exit.
+- **Landscape and portrait sizing.** Each playback window remembers a size
+  for each orientation. On a first switch from landscape to portrait, the
+  portrait window starts at the prior landscape height when space allows.
+- **Precise timeline clicks.** A click seeks to the selected timestamp, including
+  points between widely spaced keyframes. Dragging uses responsive keyframe
+  seeking.
+- **Cleaner Continue Watching.** The welcome screen hides entries when it can
+  confirm their source files are missing.
 
-Download the DMG, open it, and drag **Khua** to **Applications**. The official
-download is Developer ID signed, notarized, and stapled; no extra codec packs
-or Homebrew installation are needed to use it.
-
-## More than playback
+## Included upstream features
 
 - **Smoother motion with Motion+.** Adaptive frame interpolation makes movement
   smoother. Hold **C** to compare the original and enhanced video side by side.
@@ -69,12 +89,13 @@ Mac app is currently available.
 
 ## Build from source
 
-Building requires an Apple silicon Mac and Xcode with the macOS 26.4 SDK or later.
-You do not need the build tools to use the [official download](https://khua.app/download).
-
-Install the build tools once:
+Building this fork requires an Apple silicon Mac and Xcode with the macOS 26.4
+SDK or later. Clone the fork and install the build tools once:
 
 ```bash
+git clone https://github.com/tq-w/khuaplayer.git
+cd khuaplayer
+git checkout 0.7.0-tq-w-fork
 brew install xcodegen meson ninja cmake pkg-config
 ```
 
@@ -109,6 +130,11 @@ The generated app is located at
 the verified app to `Khua.app` at the repository root; Debug builds leave that
 copy unchanged. Both locations are ignored by Git. Local Release builds are
 still ad-hoc signed, not distribution-ready artifacts.
+
+The About window shows `0.7.0-tq-w-fork`, the same version used by the Git
+tag. The macOS bundle version field `CFBundleShortVersionString` uses
+`0.7.0` to follow Apple's
+[numeric version format](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleshortversionstring).
 
 ## Repository scope
 

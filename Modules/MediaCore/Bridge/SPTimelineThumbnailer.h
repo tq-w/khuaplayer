@@ -5,6 +5,7 @@
 // Shutdown never joins a worker that may be blocked on remote storage; the
 // worker retains and releases its own state after observing cancellation.
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import "SPDustSnapshot.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -21,6 +22,12 @@ typedef BOOL (^SPThumbSeekBusyProbe)(void);
 
 // Owning playback instance for log attribution; zero means unassigned.
 @property (nonatomic) unsigned spLogId;
+
+// Decode a single representative frame on the utility worker. Retain the
+// returned request until completion (on the main thread), or shut it down.
++ (SPTimelineThumbnailer *)thumbnailForFile:(NSURL *)url
+                                completion:(void (^)(CGImageRef _Nullable))completion
+    NS_SWIFT_NAME(thumbnail(for:completion:));
 
 // Stream color metadata from playback preparation. The independent context
 // skips stream analysis, so fill only undeclared fields and preserve explicit metadata.

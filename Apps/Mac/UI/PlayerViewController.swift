@@ -72,13 +72,14 @@ private final class LegacyChromeAdapter: PlayerChromePresenting {
     func cancelTransientInteraction() {}
 }
 
-final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenuItemValidation {
+final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenuItemValidation, NSSplitViewDelegate {
     /// One low-priority lane process-wide. Subtitle ranking is CPU-only and may
     /// cover thousands of names; serializing it prevents several player windows
     /// from turning a background convenience into a burst of foreground CPU.
     private static let directorySubtitleRankingQueue = DispatchQueue(
         label: "dev.khuaplayer.directory-subtitle-ranking", qos: .utility)
 
+    private let playbackSplit = NSSplitView()
     private let playerView = PlayerView()
     private var core: SPPlayerCore?
     private let playbackSleep = SPPlaybackSleepController()
@@ -152,6 +153,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private var everStartedPlayback = false
 
     private var windowAwaitingFirstMediaFit = true
+    private var videoWindowSizing = VideoWindowSizing()
 
     private var recentRecordedThisOpen = false
 
@@ -189,6 +191,16 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private var mediaList: [URL] = []
     private var currentMediaIndex = -1
+    private var playlistPanel: SPPlaylistPanel?
+    private let playlistViewport = NSView()
+    private var isPlaylistVisible = false
+    private var playlistAnimation: SPPlaylistAnimation?
+    private var playlistTargetFrame: NSRect?
+    private var animatedPlaylistExtent: CGFloat?
+    private var preferredPlaylistWidth: CGFloat?
+    private var preferredPreviewPlaylistWidth: CGFloat?
+    private var playlistWindowExpansion: (width: CGFloat, shiftX: CGFloat, originalWidth: CGFloat)?
+    private var folderOpenRequest: SPDirectoryMediaRequest?
     private var playlistScanGeneration: UInt64 = 0
     /// Last directory snapshot stays with the window across Previous/Next.
     /// The process-wide index coalesces physical listings across windows; this
@@ -308,23 +320,37 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
         view = NSView(frame: NSRect(origin: .zero, size: initialContentSize))
 
-        playerView.frame = view.bounds
-        playerView.autoresizingMask = [.width, .height]
-        playerView.onDoubleClick = { [weak self] in
-            guard let self else { return }
-
-            showControlsTemporarily()
-            perform(.toggleFullscreen)
-        }
+        playbackSplit.frame = view.bounds
+        playbackSplit.autoresizingMask = [.width, .height]
+        playbackSplit.isVertical = true
+        playbackSplit.dividerStyle = .thin
+        playbackSplit.delegate = self
+        playlistViewport.clipsToBounds = true
+        playerView.frame = playbackSplit.bounds
+        playerView.onDoubleClick = { [weak self] in self?.perform(.togglePlayback) }
         playerView.onMouseDown = { [weak self] event in self?.handleVideoMouseDown(event) }
         playerView.onMouseUp = { [weak self] event in self?.resolveClickCandidate(event) }
+        playerView.makeContextMenu = { [weak self] in
+            guard let self, self.hasMediaSession else { return nil }
+            let menu = NSMenu()
+            if self.hasVideoSession {
+                menu.addItem(MainMenuBuilder.rotationItem(target: self))
+            }
+            let item = NSMenuItem(title: L("playlist.autoAdvance"),
+                                  action: #selector(Self.togglePlaylistAutoAdvance), keyEquivalent: "")
+            item.target = self
+            item.state = self.playlistAutoAdvance ? .on : .off
+            menu.addItem(item)
+            return menu
+        }
         dragEffect.apply = { [weak self] strength, colorStrength, anchor in
             self?.core?.setWindowDragEffectStrength(strength, colorStrength: colorStrength, anchorPx: anchor)
         }
         playerView.onKeyDown = { [weak self] event in self?.handleKey(event) }
         playerView.onKeyUp = { [weak self] event in self?.handleKeyUp(event) }
         playerView.onFileDropped = { [weak self] url in self?.open(url: url) }
-        view.addSubview(playerView)
+        playbackSplit.addArrangedSubview(playerView)
+        view.addSubview(playbackSplit)
 
         if !deferCoreCreation {
             ensureCore()
@@ -509,6 +535,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
             self?.core?.setWindowVisibleForRendering(true)
             self?.runPendingDirectoryScanWhenFirstFramePresented()
+            if let welcome = self?.welcome, !welcome.isHidden { welcome.reload() }
         })
         observerTokens.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification, object: win, queue: .main
@@ -560,15 +587,73 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     override func viewDidLayout() {
         super.viewDidLayout()
+        layoutPlaybackViews()
+    }
 
+    private func layoutPlaybackViews() {
         guard chromeInstalled else { return }
-        chromePresenter?.layout(in: view.bounds)
+        chromePresenter?.layout(in: playerView.frame)
         if let idleHint, !idleHint.isHidden { layoutIdleHint() }
         if let overlay = compareOverlay, !overlay.isHidden { layoutCompareOverlay() }
         if let hud = turboHUD, !hud.isHidden { layoutTurboHUD() }
         if let notice = playbackNotice, !notice.isHidden { layoutPlaybackNotice() }
 
         core?.notePausedLayoutChange()
+    }
+
+    func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+        layoutSplitPanes()
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        if animatedPlaylistExtent == nil, playlistViewport.superview === playbackSplit {
+            playlistPanel?.frame = playlistViewport.bounds
+        }
+        layoutPlaybackViews()
+    }
+
+    func splitView(_ splitView: NSSplitView, shouldHideDividerAt dividerIndex: Int) -> Bool {
+        (animatedPlaylistExtent ?? .infinity) < splitView.dividerThickness
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposed: CGFloat,
+                   ofSubviewAt dividerIndex: Int) -> CGFloat {
+        if animatedPlaylistExtent != nil { return playerView.frame.maxX }
+        return max(proposed, ceil((splitView.bounds.width - splitView.dividerThickness) / 2))
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposed: CGFloat,
+                   ofSubviewAt dividerIndex: Int) -> CGFloat {
+        if animatedPlaylistExtent != nil { return playerView.frame.maxX }
+        let usableWidth = splitView.bounds.width - splitView.dividerThickness
+        let minimum = min(playlistShowsThumbnails ? 220 : 140, floor(usableWidth * playlistWidthFraction))
+        return min(proposed, usableWidth - minimum)
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainSplitPosition proposed: CGFloat,
+                   ofSubviewAt dividerIndex: Int) -> CGFloat {
+        if animatedPlaylistExtent != nil { return playerView.frame.maxX }
+        let width = splitView.bounds.width - splitView.dividerThickness - proposed
+        if playlistShowsThumbnails { preferredPreviewPlaylistWidth = width }
+        else { preferredPlaylistWidth = width }
+        return proposed
+    }
+
+    private func layoutSplitPanes() {
+        let bounds = playbackSplit.bounds
+        guard let panel = playlistPanel, playlistViewport.superview === playbackSplit else {
+            playerView.frame = bounds
+            return
+        }
+        let divider = playbackSplit.dividerThickness
+        let extent = min(bounds.width, animatedPlaylistExtent ?? playlistExtent(forWidth: bounds.width))
+        let width = max(0, extent - divider)
+        playerView.frame = NSRect(x: 0, y: 0, width: bounds.width - extent, height: bounds.height)
+        playlistViewport.frame = NSRect(x: bounds.width - width, y: 0, width: width, height: bounds.height)
+        // Keep the list laid out at full size while the viewport reveals it.
+        var panelFrame = playlistViewport.bounds
+        if animatedPlaylistExtent != nil { panelFrame.size.width = max(width, panel.frame.width) }
+        panel.frame = panelFrame
     }
 
     private func installTrackingArea() {
@@ -583,10 +668,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private func setupNewChrome() {
         let c = SPChromeView()
         c.onPlayPause = { [weak self] in self?.perform(.togglePlayback) }
+        c.onPreviousMedia = { [weak self] in self?.perform(.previousMedia) }
+        c.onNextMedia = { [weak self] in self?.perform(.nextMedia) }
+        c.onPlaylist = { [weak self] in self?.togglePlaylistAction(nil) }
         c.onSeekRelative = { [weak self] d in self?.perform(.seekRelative(d)) }
-        // Clicks and drags remain coarse keyframe seeks. This keeps each step
-        // visible and its latency independent of GOP decode length.
-        c.onScrubBegan = { [weak self] target in
+        // Wait for a drag or release before choosing the seek mode.
+        c.onScrubBegan = { [weak self] _ in
             guard let self, !self.turbo.blocksPlaybackControls else { return }
             self.yieldDirectoryScanToForegroundIO()
 
@@ -595,7 +682,6 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
             self.scrubMuteAllowed = false
             self.lastCoarseTarget = -1
-            self.scrubCoarse(to: target)
         }
         c.onScrubCoarse = { [weak self] target in
 
@@ -654,11 +740,14 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             self.thumbTrailingRequest?.cancel()
             self.core?.cancelTimelinePreview()
         }
-        c.onScrubEnded = { [weak self] _, _ in
-            guard let self else { return }
-
-            self.commitPendingScrubSeek()
+        c.onScrubEnded = { [weak self] target, dragged in
+            guard let self, self.isScrubbing else { return }
             self.isScrubbing = false
+            if dragged {
+                self.commitPendingScrubSeek()
+            } else {
+                self.perform(.seekAbsolute(target))
+            }
 
             if let core = self.core {
                 self.transitionPresentation(.timelineChanged(
@@ -686,10 +775,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.durationProvider = { [weak self] in self?.core?.duration ?? 0 }
         c.dustSnapshotProvider = { [weak self] in self?.core?.timelineDustSnapshot() }
         c.damageSnapshotProvider = { [weak self] in self?.core?.damageSnapshot() }
-        view.addSubview(c, positioned: .above, relativeTo: playerView)
-        c.layoutChrome(in: view.bounds)
+        view.addSubview(c, positioned: .above, relativeTo: playbackSplit)
+        c.layoutChrome(in: playerView.frame)
         chrome = c
         chromePresenter = c
+        c.setPlaylistVisible(isPlaylistVisible)
+        c.setFullscreen(view.window?.styleMask.contains(.fullScreen) == true)
+        refreshMediaNavigation()
 #if !SP_APP_STORE
         installChromeAutomationHooks()
 #endif
@@ -833,9 +925,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         controlBar.state = .active
         controlBar.wantsLayer = true
         controlBar.layer?.cornerRadius = 8
-        controlBar.frame = NSRect(x: 0, y: 0, width: view.bounds.width, height: 48)
+        controlBar.frame = NSRect(x: 0, y: 0, width: playerView.frame.width, height: 48)
 
-        controlBar.autoresizingMask = [.width, .maxYMargin]
         controlBar.alphaValue = 0
 
         for b in [playButton, rewindButton, forwardButton, muteButton] {
@@ -892,7 +983,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             v.autoresizingMask = []
             controlBar.addSubview(v)
         }
-        view.addSubview(controlBar, positioned: .above, relativeTo: playerView)
+        view.addSubview(controlBar, positioned: .above, relativeTo: playbackSplit)
 
         view.addSubview(hoverTimeLabel, positioned: .above, relativeTo: controlBar)
         layoutControls()
@@ -928,7 +1019,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                     self.controlBar.animator().alphaValue = 0
                 }
             },
-            layout: { [weak self] _ in self?.layoutControls() }
+            layout: { [weak self] bounds in
+                guard let self else { return }
+                self.controlBar.frame.size.width = bounds.width
+                self.layoutControls()
+            }
         )
     }
 
@@ -985,6 +1080,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private func hideControls() {
         guard isControlBarVisible else { return }
+        if isPlaylistVisible { return }
         if isScrubbing { armHideTimer(after: 1.0); return }
 
         if Self.useNewUI, let chrome, !chrome.isHidden, let win = view.window {
@@ -998,7 +1094,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     private func dismissControlsNow() {
-        guard isControlBarVisible, !Self.pinControls else { return }
+        guard isControlBarVisible, !Self.pinControls, !isPlaylistVisible else { return }
         hideControlsTimer?.invalidate()
         hideControlsTimer = nil
         isControlBarVisible = false
@@ -1080,7 +1176,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             let t = ratio * core.duration
             hoverTimeLabel.stringValue = Self.formatTime(t, core.duration)
             hoverTimeLabel.isHidden = false
-            hoverTimeLabel.frame = NSRect(x: min(max(p.x - 40, 4), view.bounds.width - 88),
+            hoverTimeLabel.frame = NSRect(x: min(max(p.x - 40, 4), playerView.frame.width - 88),
                                           y: controlBar.frame.maxY + 4, width: 84, height: 16)
         } else {
             hoverTimeLabel.isHidden = true
@@ -1144,14 +1240,14 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             else { return }
             let size = SPOpeningGlimmerView.preferredSize
             let v = SPOpeningGlimmerView(frame: NSRect(
-                x: (self.view.bounds.width - size.width) / 2,
-                y: (self.view.bounds.height - size.height) / 2,
+                x: self.playerView.frame.midX - size.width / 2,
+                y: self.playerView.frame.midY - size.height / 2,
                 width: size.width, height: size.height))
             v.autoresizingMask = [.minXMargin, .maxXMargin,
                                   .minYMargin, .maxYMargin]
             v.alphaValue = 0
             self.view.addSubview(v, positioned: .above,
-                                 relativeTo: self.playerView)
+                                 relativeTo: self.playbackSplit)
             self.openingGlimmerView = v
             self.openingGlimmerShownAt = CACurrentMediaTime()
             if Self.dbg { NSLog("[UI] Opening glimmer installed") }
@@ -1190,8 +1286,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private func layoutIdleHint() {
         guard let label = idleHint else { return }
         label.sizeToFit()
-        label.frame.origin = NSPoint(x: (view.bounds.width - label.frame.width) / 2,
-                                     y: (view.bounds.height - label.frame.height) / 2)
+        label.frame.origin = NSPoint(x: playerView.frame.midX - label.frame.width / 2,
+                                     y: playerView.frame.midY - label.frame.height / 2)
     }
 
     func showWelcomeNotice(_ text: String) {
@@ -1200,10 +1296,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     func showEmptyState() {
         setIdleHintVisible(false)
+        playlistWindowExpansion = nil
 
         if let window = view.window, !window.styleMask.contains(.fullScreen) {
             window.styleMask.remove(.resizable)
-            window.contentAspectRatio = .zero
+            window.minSize = PlayerWindowController.minimumWindowSize
+            window.spClearContentAspectConstraint()
             let target = WelcomeView.contentSize
             let current = window.contentRect(forFrameRect: window.frame).size
             if abs(current.width - target.width) >= 1
@@ -1293,7 +1391,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             // Use the same resume source as open: saved positions can be
             // newer than the recent-entry snapshot. Completed media restarts.
             let defaults = UserDefaults.standard
-            let entries = RecentPlays.load()
+            let entries = welcome.entries
                 .prefix(WelcomeView.visibleEntryCount)
                 .map { entry in
                     let position = defaults.object(
@@ -1381,6 +1479,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private var recentOpenSettled = 0
 
     func openRecentEntry(path: String) {
+        folderOpenRequest?.cancel()
+        folderOpenRequest = nil
         let requestedAt = spDebugEnabled ? ProcessInfo.processInfo.systemUptime : 0
         let diagnosticWindow = view.window?.windowNumber ?? -1
         // Yield speculative reads before the existence check and actual open,
@@ -1555,6 +1655,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     func open(url: URL, incomingSecurityScopedGrant: Bool = true) {
+        folderOpenRequest?.cancel()
+        folderOpenRequest = nil
+        if url.hasDirectoryPath {
+            openFolder(url, incomingSecurityScopedGrant: incomingSecurityScopedGrant)
+            return
+        }
         let requestedAt = spDebugEnabled ? ProcessInfo.processInfo.systemUptime : 0
 
         dismissFailurePresentation()
@@ -1578,6 +1684,43 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         SPMainThreadSentinel.phase("open.request") {
             performOpenRequest(url: url,
                                incomingSecurityScopedGrant: incomingSecurityScopedGrant)
+        }
+    }
+
+    private func openFolder(_ directory: URL, incomingSecurityScopedGrant: Bool) {
+#if SP_APP_STORE
+        SPFolderGrants.remember(folder: directory)
+        if incomingSecurityScopedGrant { spReleaseSecurityScopedGrant(directory) }
+#endif
+        dismissFailurePresentation()
+        // Invalidate a pending Continue Watching probe when a new item is chosen.
+        recentOpenToken &+= 1
+        recentOpenSettled = recentOpenToken
+        folderOpenRequest = SPDirectoryMediaIndex.shared.requestSnapshot(
+            for: directory, mediaExtensions: Self.mediaExtensions, forceRefresh: true
+        ) { [weak self] snapshot in
+            guard let self else { return }
+            self.folderOpenRequest = nil
+            guard let snapshot else {
+                self.presentNonBlockingAlert(message: L("playlist.folderUnavailable"),
+                                             informative: directory.lastPathComponent)
+                return
+            }
+            guard let first = snapshot.mediaFiles.first else {
+                self.presentNonBlockingAlert(message: L("playlist.folderEmpty"),
+                                             informative: directory.lastPathComponent)
+                return
+            }
+            let controller = (NSApp.delegate as? AppDelegate)?
+                .windowController(forOpenPath: first.path)?.playerViewController ?? self
+            controller.directorySnapshot = snapshot
+            controller.open(url: first, incomingSecurityScopedGrant: false)
+            guard controller.hasMediaSession, controller.openMediaPath == first.path else { return }
+            controller.applyDirectorySnapshot(
+                snapshot, for: first, generation: controller.playlistScanGeneration,
+                uiLanguage: Bundle.main.preferredLocalizations.first ?? "en"
+            )
+            controller.setPlaylistVisible(true)
         }
     }
 
@@ -1737,8 +1880,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 #endif
         playlistScanGeneration &+= 1
 
-        mediaList = [url]
-        currentMediaIndex = 0
+        if let snapshot = directorySnapshot, let index = snapshot.mediaIndex(of: url) {
+            mediaList = snapshot.mediaFiles
+            currentMediaIndex = index
+        } else {
+            mediaList = [url]
+            currentMediaIndex = 0
+        }
 
         externalSubtitleCandidates.removeAll()
         directoryAutoSubtitleCandidates.removeAll()
@@ -1774,6 +1922,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             }
 #endif
         }
+        refreshMediaNavigation()
     }
 
     @discardableResult
@@ -1876,6 +2025,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             mediaList = list
             currentMediaIndex = 0
         }
+        refreshMediaNavigation()
 
         scheduleDirectorySubtitleRanking(snapshot, for: mediaURL,
                                          generation: generation,
@@ -2141,6 +2291,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             self.applyDirectorySnapshot(snapshot, for: request.mediaURL,
                                         generation: request.generation,
                                         uiLanguage: request.uiLanguage)
+            // A short clip may finish before its same-folder list is ready.
+            self.scheduleNextMediaAfterEnd()
         }
     }
 
@@ -2223,6 +2375,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         playbackCursor?.setHasVideo(false)
         if destroyingWindow { windowDestructionPending = true }
         dismissOpenPanelPresentation() // Close a standalone panel but retain its cached instance.
+        folderOpenRequest?.cancel()
+        folderOpenRequest = nil
+        setPlaylistVisible(false, animated: false)
         openMediaPath = nil
         replayResumeResetArmedPath = nil
 
@@ -2241,6 +2396,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         directorySnapshot = nil
         mediaList.removeAll(keepingCapacity: false)
         currentMediaIndex = -1
+        refreshMediaNavigation()
         externalSubtitleCandidates.removeAll()
         directoryAutoSubtitleCandidates.removeAll()
         activeExternalSubtitleURL = nil
@@ -2275,22 +2431,333 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         if hadWelcome { welcome?.rerollTexture() }
     }
 
-    func playNextMedia() {
-#if SP_APP_STORE
-        if requestPlaylistFolderAccessIfNeeded() { return }
-#endif
-        guard mediaList.count > 1 else { return }
-        let next = (currentMediaIndex + 1) % mediaList.count
-        open(url: mediaList[next])
+    private func adjacentMediaIndex(offset: Int) -> Int? {
+        guard mediaList.indices.contains(currentMediaIndex) else { return nil }
+        let index = currentMediaIndex + offset
+        return mediaList.indices.contains(index) ? index : nil
     }
 
-    func playPreviousMedia() {
+    private func playAdjacentMedia(offset: Int) {
 #if SP_APP_STORE
         if requestPlaylistFolderAccessIfNeeded() { return }
 #endif
-        guard mediaList.count > 1 else { return }
-        let prev = (currentMediaIndex - 1 + mediaList.count) % mediaList.count
-        open(url: mediaList[prev])
+        guard let index = adjacentMediaIndex(offset: offset) else { return }
+        open(url: mediaList[index])
+    }
+
+    private var mediaNavigation: (previous: Bool, next: Bool) {
+        guard hasMediaSession else { return (false, false) }
+        if playlistFolderAccessRequestable { return (true, true) }
+        return (adjacentMediaIndex(offset: -1) != nil, adjacentMediaIndex(offset: 1) != nil)
+    }
+
+    private func refreshMediaNavigation() {
+        let navigation = mediaNavigation
+        chrome?.setMediaNavigation(previous: navigation.previous, next: navigation.next)
+        if isPlaylistVisible {
+            playlistPanel?.update(urls: mediaList, currentIndex: currentMediaIndex)
+        }
+    }
+
+    private var playlistShowsThumbnails: Bool { playlistPanel?.showsThumbnails == true }
+    private var playlistWidthFraction: CGFloat { playlistShowsThumbnails ? 0.42 : 0.32 }
+
+    private func playlistWidth(forUsableWidth width: CGFloat) -> CGFloat {
+        let preferred = playlistShowsThumbnails ? preferredPreviewPlaylistWidth : preferredPlaylistWidth
+        let maximum: CGFloat = playlistShowsThumbnails ? 420 : 280
+        return preferred ?? min(maximum, floor(width * playlistWidthFraction))
+    }
+
+    private func playlistExtent(forWidth width: CGFloat) -> CGFloat {
+        let divider = playbackSplit.dividerThickness
+        let usable = max(0, width - divider)
+        return divider + min(playlistWidth(forUsableWidth: usable), floor(usable / 2))
+    }
+
+    @objc func togglePlaylistAction(_ sender: Any?) {
+        guard hasMediaSession else { return }
+        setPlaylistVisible(!isPlaylistVisible)
+#if SP_APP_STORE
+        if isPlaylistVisible { _ = requestPlaylistFolderAccessIfNeeded() }
+#endif
+    }
+
+    private func setPlaylistVisible(_ visible: Bool, animated: Bool = true) {
+        guard visible != isPlaylistVisible else {
+            if !animated { finishPlaylistTransition() }
+            return
+        }
+        if visible, playlistPanel == nil {
+            let panel = SPPlaylistPanel(frame: playlistViewport.bounds)
+            panel.onClose = { [weak self] in self?.setPlaylistVisible(false) }
+            panel.onViewChange = { [weak self] in self?.playlistViewChanged() }
+            panel.onPlay = { [weak self] url in
+                guard let self else { return }
+                guard !self.turbo.blocksPlaybackControls else {
+                    self.refreshMediaNavigation()
+                    return
+                }
+                self.open(url: url, incomingSecurityScopedGrant: false)
+                self.refreshMediaNavigation()
+                self.view.window?.makeFirstResponder(self.playerView)
+            }
+            playlistViewport.addSubview(panel)
+            playlistPanel = panel
+        }
+
+        isPlaylistVisible = visible
+        chrome?.setPlaylistVisible(visible)
+        syncWindowAspectRatio()
+        var targetFrame = playlistTargetFrame ?? view.window?.frame
+        if let window = view.window, let frame = targetFrame, allowsPlaylistWindowResize(window),
+           !visible || !windowAwaitingFirstMediaFit || core?.audioOnlySession == true {
+            // A reversal uses the intended frame of the outgoing transition
+            // to calculate window growth or restoration, even mid-animation.
+            targetFrame = windowFrameForPlaylist(from: frame, in: window)
+        }
+        transitionPlaylist(to: targetFrame, animated: animated)
+        if visible {
+            playlistPanel?.update(urls: mediaList, currentIndex: currentMediaIndex)
+            showControlsTemporarily()
+        } else {
+            view.window?.makeFirstResponder(playerView)
+            if isControlBarVisible { armHideTimer(after: 2.5) }
+        }
+    }
+
+    private func playlistViewChanged() {
+        guard isPlaylistVisible, let window = view.window else { return }
+        var target = playlistTargetFrame ?? window.frame
+        if allowsPlaylistWindowResize(window),
+           !windowAwaitingFirstMediaFit || core?.audioOnlySession == true {
+            let base = playlistBaseFrame(from: target, in: window)
+            target = expandedFrameForPlaylist(base, in: window)
+        }
+        transitionPlaylist(to: target)
+        window.makeFirstResponder(playerView)
+    }
+
+    private func transitionPlaylist(to targetFrame: NSRect?, animated: Bool = true) {
+        let fromExtent = animatedPlaylistExtent ?? (playlistViewport.superview === playbackSplit
+            ? playbackSplit.bounds.width - playerView.frame.width : 0)
+        cancelPlaylistAnimation()
+        playlistTargetFrame = targetFrame
+        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let window = view.window, let targetFrame,
+              (window as? PlayerWindow)?.isFullscreenTransitioning != true else {
+            finishPlaylistTransition()
+            return
+        }
+
+        let fromFrame = window.frame
+        let toExtent = isPlaylistVisible
+            ? playlistExtent(forWidth: window.contentRect(forFrameRect: targetFrame).width) : 0
+        if fromFrame == targetFrame, fromExtent == toExtent {
+            finishPlaylistTransition()
+            return
+        }
+
+        animatedPlaylistExtent = fromExtent
+        mountPlaylistViewport()
+        if let panel = playlistPanel {
+            panel.setFrameSize(NSSize(width: max(fromExtent, toExtent) - playbackSplit.dividerThickness,
+                                     height: playbackSplit.bounds.height))
+        }
+        layoutSplitPanes()
+        layoutPlaybackViews()
+
+        // Drive the window and split from the same eased progress so the
+        // video keeps its width when there is room to grow the window.
+        let animation = SPPlaylistAnimation(duration: 0.26, animationCurve: .easeInOut)
+        animation.animationBlockingMode = .nonblocking
+        animation.frameRate = 60
+        animation.onFrame = { [weak self, weak window] progress, finished in
+            guard let self, let window else { return }
+            if finished {
+                self.finishPlaylistTransition()
+                return
+            }
+            self.animatedPlaylistExtent = fromExtent + (toExtent - fromExtent) * progress
+            if fromFrame != targetFrame {
+                var frame = fromFrame
+                frame.origin.x += (targetFrame.minX - fromFrame.minX) * progress
+                frame.size.width += (targetFrame.width - fromFrame.width) * progress
+                window.setFrame(frame, display: false)
+            }
+            self.layoutSplitPanes()
+            self.layoutPlaybackViews()
+        }
+        playlistAnimation = animation
+        animation.start()
+    }
+
+    private func mountPlaylistViewport() {
+        if playlistViewport.superview !== playbackSplit {
+            playbackSplit.addArrangedSubview(playlistViewport)
+        }
+    }
+
+    private func cancelPlaylistAnimation() {
+        playlistAnimation?.onFrame = nil
+        playlistAnimation?.stop()
+        playlistAnimation = nil
+    }
+
+    private func finishPlaylistTransition() {
+        cancelPlaylistAnimation()
+        let target = playlistTargetFrame
+        playlistTargetFrame = nil
+        animatedPlaylistExtent = nil
+        if isPlaylistVisible {
+            mountPlaylistViewport()
+        } else {
+            playlistViewport.removeFromSuperview()
+        }
+        if let window = view.window, let target, window.frame != target {
+            window.setFrame(target, display: true)
+        }
+        layoutSplitPanes()
+        layoutPlaybackViews()
+        syncWindowAspectRatio()
+    }
+
+    private func adjustWindowForPlaylist() {
+        guard let window = view.window, allowsPlaylistWindowResize(window) else { return }
+        let target = windowFrameForPlaylist(from: playlistTargetFrame ?? window.frame, in: window)
+        if playlistAnimation != nil {
+            if target != playlistTargetFrame { transitionPlaylist(to: target) }
+        } else if target != window.frame {
+            window.setFrame(target, display: true)
+        }
+    }
+
+    private func allowsPlaylistWindowResize(_ window: NSWindow) -> Bool {
+        let playerWindow = window as? PlayerWindow
+        return !window.styleMask.contains(.fullScreen) && playerWindow?.isFilled != true
+            && playerWindow?.isFullscreenTransitioning != true
+    }
+
+    private func windowFrameForPlaylist(from frame: NSRect, in window: NSWindow) -> NSRect {
+        if isPlaylistVisible {
+            guard playlistWindowExpansion == nil else { return frame }
+            return expandedFrameForPlaylist(frame, in: window)
+        }
+        let base = playlistBaseFrame(from: frame, in: window)
+        playlistWindowExpansion = nil
+        return base
+    }
+
+    private func playlistBaseFrame(from frame: NSRect, in window: NSWindow) -> NSRect {
+        guard let expansion = playlistWindowExpansion else { return frame }
+        var base = frame
+        let minimum = min(window.minSize.width, expansion.originalWidth, frame.width)
+        base.size.width = max(minimum, frame.width - expansion.width)
+        base.origin.x -= expansion.shiftX
+        if let screen = window.screen {
+            let visible = screen.visibleFrame
+            base.origin.x = max(visible.minX, min(base.minX, visible.maxX - base.width))
+        }
+        return base
+    }
+
+    private func expandedFrameForPlaylist(_ frame: NSRect, in window: NSWindow) -> NSRect {
+        playlistWindowExpansion = nil
+        guard let screen = window.screen else { return frame }
+        let visible = screen.visibleFrame
+        let videoWidth = window.contentRect(forFrameRect: frame).width
+        let desiredSidebar = playlistWidth(forUsableWidth: videoWidth / (1 - playlistWidthFraction))
+        let desiredGrowth = min(desiredSidebar, floor(videoWidth)) + playbackSplit.dividerThickness
+        let growth = min(desiredGrowth, floor(visible.width - frame.width))
+        guard growth > 0 else { return frame }
+        var expanded = frame
+        expanded.size.width += growth
+        expanded.origin.x = max(visible.minX, min(expanded.minX, visible.maxX - expanded.width))
+        playlistWindowExpansion = (width: growth, shiftX: expanded.minX - frame.minX, originalWidth: frame.width)
+        return expanded
+    }
+
+    private var videoAspect: NSSize {
+        guard let info = core?.videoInfo, info.width > 0, info.height > 0 else { return .zero }
+        return NSSize(width: CGFloat(info.width), height: CGFloat(info.height))
+    }
+
+    private func syncWindowAspectRatio() {
+        guard let window = view.window else { return }
+        // AppKit owns the frame while filling the screen or changing Spaces.
+        let freeWindowSize = !allowsPlaylistWindowResize(window)
+            || isPlaylistVisible || playlistViewport.superview === playbackSplit
+        let ratio = freeWindowSize ? .zero : videoAspect
+        if ratio == .zero {
+            window.spClearContentAspectConstraint()
+        } else if window.contentAspectRatio != ratio {
+            window.contentAspectRatio = ratio
+        }
+    }
+
+    func prepareForWindowTransition() {
+        if playlistAnimation != nil { finishPlaylistTransition() }
+    }
+
+    func windowDidZoom() {
+        syncWindowAspectRatio()
+        guard let window = view.window, allowsPlaylistWindowResize(window) else { return }
+        if fitCurrentVideoWindow() { return }
+        if isPlaylistVisible { playlistViewChanged() }
+        else { adjustWindowForPlaylist() }
+    }
+
+    func windowWillChangeFullscreen() {
+        // A system-initiated transition may already own the window frame.
+        // Settle the split without applying a queued window resize.
+        if playlistAnimation != nil {
+            playlistTargetFrame = nil
+            finishPlaylistTransition()
+        }
+        syncWindowAspectRatio()
+    }
+
+    func windowDidChangeFullscreen() {
+        guard let window = view.window else { return }
+        let fullscreen = window.styleMask.contains(.fullScreen)
+        syncWindowAspectRatio()
+        chrome?.setFullscreen(fullscreen)
+        if hasMediaSession { window.makeFirstResponder(playerView) }
+        showControlsTemporarily()
+        if !fullscreen, !fitCurrentVideoWindow() { adjustWindowForPlaylist() }
+    }
+
+    func rememberResizedVideoWindow() {
+        guard hasVideoSession, !windowAwaitingFirstMediaFit,
+              let window = view.window, allowsPlaylistWindowResize(window),
+              let aspect = videoWindowSizing.lastAspect else { return }
+        let base = playlistBaseFrame(from: window.frame, in: window)
+        videoWindowSizing.remember(window.contentRect(forFrameRect: base).size, for: aspect)
+    }
+
+    private static let playlistAutoAdvanceKey = "sp.playlist.autoAdvance"
+
+    private var playlistAutoAdvance: Bool {
+        UserDefaults.standard.object(forKey: Self.playlistAutoAdvanceKey) as? Bool ?? true
+    }
+
+    @objc private func togglePlaylistAutoAdvance() {
+        UserDefaults.standard.set(!playlistAutoAdvance, forKey: Self.playlistAutoAdvanceKey)
+    }
+
+    private func scheduleNextMediaAfterEnd() {
+        guard playlistAutoAdvance, hasMediaSession, folderOpenRequest == nil, let core, core.state == .ended,
+              !core.sourceGrowing, !core.sourceWaiting, !core.sourceStalled,
+              core.availableEndSeconds < 0,
+              adjacentMediaIndex(offset: 1) != nil else { return }
+        let generation = playlistScanGeneration
+        // Let the core finish delivering its end-of-playback callbacks first.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.playlistAutoAdvance, self.hasMediaSession,
+                  self.playlistScanGeneration == generation,
+                  self.folderOpenRequest == nil, self.core?.state == .ended, self.view.window?.attachedSheet == nil,
+                  let index = self.adjacentMediaIndex(offset: 1) else { return }
+            self.open(url: self.mediaList[index], incomingSecurityScopedGrant: false)
+        }
     }
 
     private var playlistFolderAccessRequestable: Bool {
@@ -2342,6 +2809,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                                          window: self.view.window) { granted in
                 guard granted else {
                     Self.declinedPlaylistFolders.insert(directory.path)
+                    self.refreshMediaNavigation()
                     return
                 }
                 scan()
@@ -2377,6 +2845,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
         if state == .ended {
             persistCompletedResumeState(core)
+            scheduleNextMediaAfterEnd()
         } else if state == .playing {
             resetResumeStateForReplayIfNeeded(core)
         }
@@ -2392,6 +2861,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             cancelTransientInteractions()
 
             hasMediaSession = false
+            setPlaylistVisible(false, animated: false)
+            refreshMediaNavigation()
             playbackCursor?.setHasVideo(false)
             playlistScanGeneration &+= 1
             cancelDirectoryScanForSessionBoundary()
@@ -2440,17 +2911,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             showControlsTemporarily()
         }
         if state == .playing {
-            let info = core.videoInfo
-            if info.width > 0 && info.height > 0 {
-                let aspect = NSSize(width: CGFloat(info.width), height: CGFloat(info.height))
-
-                if let window = view.window, window.contentAspectRatio != aspect {
-                    window.contentAspectRatio = aspect
-                }
-                // contentAspectRatio constrains future manual resizing but does
-                // not resize immediately, so align the window to the media ratio
-                // as soon as playback becomes ready.
+            let aspect = videoAspect
+            if aspect != .zero {
+                syncWindowAspectRatio()
                 resizeWindowToVideoAspect(aspect)
+            } else if isPlaylistVisible {
+                adjustWindowForPlaylist()
             }
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -2464,30 +2930,49 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
     }
 
-    private func resizeWindowToVideoAspect(_ aspect: NSSize) {
-        guard aspect.width > 0, aspect.height > 0,
-              let window = view.window,
-              !window.styleMask.contains(.fullScreen) else { return }
-        let frame = window.frame
-        let content = window.contentRect(forFrameRect: frame)
-        let chromeH = frame.height - content.height
-        var w = content.width
+    @discardableResult
+    private func fitCurrentVideoWindow() -> Bool {
+        guard hasVideoSession, let core,
+              core.state == .playing || core.state == .paused || core.state == .ended else { return false }
+        return resizeWindowToVideoAspect(videoAspect)
+    }
 
+    @discardableResult
+    private func resizeWindowToVideoAspect(_ aspect: NSSize) -> Bool {
+        guard aspect.width > 0, aspect.height > 0,
+              let window = view.window, allowsPlaylistWindowResize(window) else { return false }
         let fromWelcome = windowAwaitingFirstMediaFit
-        if fromWelcome {
-            windowAwaitingFirstMediaFit = false
-            let maxW = (window.screen?.visibleFrame.width ?? 1280) - 40
-            w = min(1280, maxW)
+        let orientationChanged = videoWindowSizing.changesOrientation(to: aspect)
+        guard fromWelcome || !videoWindowSizing.hasSameAspect(as: aspect) else { return false }
+
+        if playlistAnimation != nil { finishPlaylistTransition() }
+        let frame = playlistBaseFrame(from: window.frame, in: window)
+        let content = window.contentRect(forFrameRect: frame)
+        // Preserve the split layout between similarly oriented items.
+        if isPlaylistVisible, !fromWelcome, !orientationChanged {
+            videoWindowSizing.remember(content.size, for: aspect)
+            return false
         }
-        var h = (w * aspect.height / aspect.width).rounded()
-        if let vis = window.screen?.visibleFrame {
-            let maxH = vis.height - chromeH
-            if h > maxH {
-                h = maxH.rounded(.down)
-                w = (h * aspect.width / aspect.height).rounded()
-            }
+        let chromeH = frame.height - content.height
+        let visible = window.screen?.visibleFrame
+        let initial = fromWelcome ? LaunchWindowSize.mediaContentSize(visible: visible?.size ?? .zero) : nil
+        let preferred = videoWindowSizing.preferredSize(for: aspect, current: content.size, initial: initial)
+        let scale = visible.map { min(1, $0.width / preferred.width,
+                                      max(1, $0.height - chromeH) / preferred.height) } ?? 1
+        var minimum = PlayerWindowController.minimumWindowSize
+        if VideoWindowSizing.Orientation(aspect) == .portrait {
+            let widthAtMinimumHeight = (minimum.height * aspect.width / aspect.height).rounded(.up)
+            minimum.width = min(minimum.width, max(180, widthAtMinimumHeight))
         }
-        if abs(h - content.height) < 1, abs(w - content.width) < 1 { return }
+        window.minSize = minimum
+        let w = max(minimum.width, (preferred.width * scale).rounded())
+        let h = max(minimum.height - chromeH, (preferred.height * scale).rounded())
+        windowAwaitingFirstMediaFit = false
+        videoWindowSizing.remember(NSSize(width: w, height: h), for: aspect,
+                                   preferredSize: scale < 1 ? preferred : nil)
+        if !isPlaylistVisible, playlistWindowExpansion == nil,
+           abs(h - content.height) < 1, abs(w - content.width) < 1 { return true }
+        playlistWindowExpansion = nil
         if spDebugEnabled {
             NSLog("[UI] 窗口贴合视频比例 %.0fx%.0f → %.0fx%.0f", content.width,
                   content.height, w, h)
@@ -2502,9 +2987,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         } else {
             newFrame.origin.y = frame.maxY - newFrame.height
         }
-        if let vis = window.screen?.visibleFrame {
+        if let vis = visible {
             newFrame.origin.x = max(vis.minX, min(newFrame.origin.x, vis.maxX - newFrame.width))
             newFrame.origin.y = max(vis.minY, min(newFrame.origin.y, vis.maxY - newFrame.height))
+        }
+        if isPlaylistVisible {
+            window.setFrame(expandedFrameForPlaylist(newFrame, in: window), display: true)
+            return true
         }
         // NSMoveHelper's synchronous animation can occupy the main thread for
         // roughly 200-500 ms while the audio clock continues. The animator proxy
@@ -2513,6 +3002,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             ctx.duration = 0.22
             window.animator().setFrame(newFrame, display: true)
         }
+        return true
     }
 
     func playerCore(_ core: SPPlayerCore, didUpdatePosition position: Double, duration: Double) {
@@ -2823,13 +3313,15 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private var commandContext: PlayerCommandContext {
         guard let core else { return .empty }
+        let navigation = mediaNavigation
         return PlayerCommandContext(
             hasMedia: hasMediaSession,
             position: core.position,
             duration: core.duration,
             volumePercent: Double(core.volume) * 100,
             volumeBoostUnlocked: volumeBoostUnlocked,
-            hasMultipleMedia: mediaList.count > 1 || playlistFolderAccessRequestable,
+            canGoToPreviousMedia: navigation.previous,
+            canGoToNextMedia: navigation.next,
 
             frameInterpolationAvailable: core.frameInterpolationAvailable && !core.frameInterpolationContentBypassed,
             frameInterpolationRequested: core.frameInterpolationMode.rawValue != 0,
@@ -2935,9 +3427,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         case .setMirror(let mode):
             core?.setMirror(mode)
         case .previousMedia:
-            playPreviousMedia()
+            playAdjacentMedia(offset: -1)
         case .nextMedia:
-            playNextMedia()
+            playAdjacentMedia(offset: 1)
         case .seekRelative, .adjustVolumePercent, .toggleFrameInterpolation, .toggleXDR:
             assertionFailure("PlayerCommandPolicy must resolve derived commands")
         }
@@ -3106,9 +3598,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         return core?.lastSettledCoarseSeekLandingSeconds ?? -1
     }
 
-    // Timeline seeking stays on keyframes. Each click or drag step reaches one
-    // frame in roughly 20 ms without a second refinement jump. Position updates
-    // align the slider to the actual keyframe rather than the requested pixel.
+    // The legacy debug slider uses the same coarse seeks as keyboard steps.
     @objc private func sliderChanged() {
         guard let core, core.duration > 0 else { return }
         yieldDirectoryScanToForegroundIO()
@@ -3186,7 +3676,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             NSLog("[UI] Open panel construction: %.0fms",
                   (ProcessInfo.processInfo.systemUptime - t0) * 1000)
         }
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
 #if !SP_APP_STORE
         // NSOpenPanel persists its directory bookmark. Use ~/Movies only when
@@ -3473,6 +3963,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(togglePlaylistAction(_:)) {
+            menuItem.state = isPlaylistVisible ? .on : .off
+            return hasMediaSession
+        }
         if menuItem.action == #selector(frameInterpolationAction(_:)) {
             return hasVideoSession
         }
@@ -3481,7 +3975,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             return captionsMenuAvailable
         }
         if menuItem.action == #selector(forcedAspectAction(_:)) ||
-           menuItem.action == #selector(cropAspectAction(_:)) {
+           menuItem.action == #selector(cropAspectAction(_:)) ||
+           menuItem.action == #selector(rotationAction(_:)) {
             return hasVideoSession
         }
         if let action = menuItem.action { return responds(to: action) }
@@ -3564,7 +4059,6 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     @objc func seekBackwardAction(_ sender: Any?) { perform(.seekRelative(-5)) }
     @objc func seekForwardBigAction(_ sender: Any?) { perform(.seekRelative(30)) }
     @objc func seekBackwardBigAction(_ sender: Any?) { perform(.seekRelative(-30)) }
-    @objc func toggleFullscreenAction(_ sender: Any?) { perform(.toggleFullscreen) }
 
     private func seekWithRepeat(_ step: Double, ownerKeyCode: UInt16) {
 
@@ -3624,57 +4118,6 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
     }
 
-    // A held volume key cannot both reach 100% and confirm boost.
-    private func volumeWithRepeat(_ delta: Double, ownerKeyCode: UInt16) {
-        if repeatOwnerKeyCode != nil, repeatOwnerKeyCode != ownerKeyCode { stopRepeat() }
-        var isInitialPhysicalPress = true
-        startRepeat(initialDelay: 0.25, repeatInterval: 0.10,
-                    ownerKeyCode: ownerKeyCode) { [weak self] in
-            guard let self else { return }
-            let mayUnlock = isInitialPhysicalPress
-            isInitialPhysicalPress = false
-            self.applyVolumeStep(delta, mayUnlockBoost: mayUnlock)
-        }
-    }
-
-    private func applyVolumeStep(_ delta: Double, mayUnlockBoost: Bool) {
-        guard let core else { stopRepeat(); return }
-        let percent = Double(core.volume) * 100
-
-        if delta > 0, !volumeBoostUnlocked {
-            if percent >= 100 {
-                if mayUnlockBoost, volumeBoostPrompted {
-                    volumeBoostUnlocked = true
-                    clearVolumeBoostPrompt()
-                    perform(.setVolumePercent(min(500, percent + delta)))
-                } else {
-                    // Re-arm confirmation when the prompt is absent or expired.
-                    armVolumeBoostPrompt()
-                    publishVolumePresentation()
-                    showControlsTemporarily()
-                    // Require a separate physical key press for confirmation.
-                    stopRepeat()
-                }
-                return
-            }
-
-            let target = min(100, percent + delta)
-            perform(.setVolumePercent(target))
-            return
-        }
-
-        if delta < 0, volumeBoostPrompted {
-            clearVolumeBoostPrompt()
-        }
-        let limit = volumeBoostUnlocked ? 500.0 : 100.0
-        if (delta > 0 && percent >= limit) || (delta < 0 && percent <= 0) {
-            publishVolumePresentation()
-            stopRepeat()
-            return
-        }
-        perform(.adjustVolumePercent(delta))
-    }
-
     private func startRepeat(initialDelay: TimeInterval,
                              repeatInterval: TimeInterval = 0.03,
                              ownerKeyCode: UInt16,
@@ -3722,11 +4165,6 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             setMotionCompare(false)
             return
         }
-        // Play the boost invitation when the confirming key is released.
-        if event.keyCode == 126, volumeBoostPrompted, !volumeBoostUnlocked {
-            chrome?.playVolumeBoostInvitation()
-        }
-
         if let owner = repeatOwnerKeyCode, event.keyCode != owner { return }
         stopRepeat()
     }
@@ -3774,7 +4212,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private func layoutCompareOverlay() {
         guard let overlay = compareOverlay else { return }
-        overlay.frame = view.bounds
+        overlay.frame = playerView.frame
         let b = overlay.bounds
         compareDivider?.frame = NSRect(x: b.midX - 1.5, y: 0, width: 3, height: b.height)
 
@@ -3797,7 +4235,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private static func turboAllowedKey(_ event: NSEvent) -> Bool {
         switch event.keyCode {
-        case 53, 125, 126: return true
+        case 53: return true
         default: break
         }
         switch event.charactersIgnoringModifiers {
@@ -3922,7 +4360,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         if let win = view.window, let content = win.contentView {
             topInset = content.bounds.maxY - win.contentLayoutRect.maxY
         }
-        notice.place(in: view.bounds, topInset: topInset)
+        notice.place(in: playerView.frame, topInset: topInset)
     }
 
     private func layoutTurboHUD() {
@@ -3932,7 +4370,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         if let win = view.window, let content = win.contentView {
             topInset = content.bounds.maxY - win.contentLayoutRect.maxY
         }
-        hud.place(in: view.bounds, topInset: topInset)
+        hud.place(in: playerView.frame, topInset: topInset)
     }
 
     private func stopRepeat() {
@@ -4114,7 +4552,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     private func toggleFullscreen() {
-        view.window?.toggleFullScreen(nil)
+        guard let window = view.window else { return }
+        prepareForWindowTransition()
+        window.toggleFullScreen(nil)
     }
 
     private func handleKey(_ event: NSEvent) {
@@ -4140,11 +4580,6 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
 
         switch event.keyCode {
-        case 53: // PlayerView consumes key events, so handle fullscreen Escape here.
-            if view.window?.styleMask.contains(.fullScreen) == true {
-                toggleFullscreen()
-            }
-            return
         case 124: // →
             seekWithRepeat(+5, ownerKeyCode: event.keyCode)
             return
@@ -4152,10 +4587,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             seekWithRepeat(-5, ownerKeyCode: event.keyCode)
             return
         case 126: // ↑
-            volumeWithRepeat(+5, ownerKeyCode: event.keyCode)
+            perform(.previousMedia)
             return
         case 125: // ↓
-            volumeWithRepeat(-5, ownerKeyCode: event.keyCode)
+            perform(.nextMedia)
             return
         default:
             break
@@ -4163,8 +4598,6 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         switch event.charactersIgnoringModifiers {
         case " ":
             turboSpaceDown()
-        case "f", "F":
-            perform(.toggleFullscreen)
         case "[":
             perform(.setPlaybackRate((core?.playbackRate ?? 1.0) / 1.25))
         case "]":

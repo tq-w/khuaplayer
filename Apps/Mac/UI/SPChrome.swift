@@ -2747,6 +2747,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
 #endif
 
     var onPlayPause: (() -> Void)?
+    var onPreviousMedia: (() -> Void)?
+    var onNextMedia: (() -> Void)?
+    var onPlaylist: (() -> Void)?
     var onSeekRelative: ((Double) -> Void)?
     var onScrubBegan: ((Double) -> Void)?
     var onScrubCoarse: ((Double) -> Void)?
@@ -2774,7 +2777,10 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     static let rateOptions: [Double] = [0.25, 0.5, 1, 1.25, 1.5, 2, 3, 4, 5]
 
     private let scrim = CAGradientLayer()
+    private let previousBtn = SPIconButton(symbol: "backward.end.fill", pointSize: SPM.symAux, size: SPM.btnAux)
     private let playBtn = SPPlayPauseButton(size: SPM.btnMain)
+    private let nextBtn = SPIconButton(symbol: "forward.end.fill", pointSize: SPM.symAux, size: SPM.btnAux)
+    private var mediaNavigation = (previous: false, next: false)
     private let backBtn = SPSpinIconButton(
         symbol: "gobackward.5", accessibilityLabel: L("menu.play.backward5"),
         pointSize: SPM.symAux, size: SPM.btnAux)
@@ -2783,6 +2789,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         pointSize: SPM.symAux, size: SPM.btnAux)
     private let muteBtn = SPIconButton(symbol: "speaker.wave.2.fill", pointSize: SPM.symAux, size: SPM.btnAux)
     private let fsBtn = SPIconButton(symbol: "arrow.up.left.and.arrow.down.right", pointSize: SPM.symAux, size: SPM.btnAux)
+    private let playlistBtn = SPIconButton(symbol: "list.bullet.rectangle", pointSize: SPM.symAux, size: SPM.btnAux)
     private let volSlider = SPVolumeControl(frame: .zero)
     private let rateChip = SPChipButton(width: 48)
 
@@ -2892,17 +2899,27 @@ final class SPChromeView: NSView, PlayerChromePresenting {
                              "opacity": NSNull(), "transform": NSNull(), "lineWidth": NSNull()]
         layer?.insertSublayer(turboRing, above: scrim)
 
+        previousBtn.target = self; previousBtn.action = #selector(previousTapped)
         playBtn.target = self; playBtn.action = #selector(playTapped)
+        nextBtn.target = self; nextBtn.action = #selector(nextTapped)
+        previousBtn.toolTip = L("menu.play.previousMedia")
+        nextBtn.toolTip = L("menu.play.nextMedia")
+        previousBtn.setAccessibilityLabel(L("menu.play.previousMedia"))
+        nextBtn.setAccessibilityLabel(L("menu.play.nextMedia"))
+        updateMediaNavigationButtons()
         backBtn.target = self; backBtn.action = #selector(backTapped)
         fwdBtn.target = self; fwdBtn.action = #selector(fwdTapped)
         muteBtn.target = self; muteBtn.action = #selector(muteTapped)
         fsBtn.target = self; fsBtn.action = #selector(fsTapped)
+        playlistBtn.target = self; playlistBtn.action = #selector(playlistTapped)
+        playlistBtn.toolTip = L("playlist.title")
+        playlistBtn.setAccessibilityLabel(L("playlist.title"))
 
         volSlider.target = self
         volSlider.action = #selector(volChanged)
         volSlider.onBoostIntent = { [weak self] in self?.onVolumeBoostIntent?() }
         volSlider.onExpansionChanged = { [weak self] _, animated in
-            self?.layoutRightControls(animateVolume: animated)
+            self?.layoutControlRow(animateVolume: animated)
         }
 
         rateChip.setText("1×")
@@ -2965,9 +2982,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         }
 
         // Omitted feature chips never enter the view or layout hierarchy.
-        var installedViews: [NSView] = [track, playBtn, backBtn, fwdBtn]
+        var installedViews: [NSView] = [track, previousBtn, playBtn, nextBtn, backBtn, fwdBtn]
         if SPFeatures.enhancements { installedViews += [motionChip] }
-        installedViews += [xdrChip, hdrLabel, rateChip, muteBtn, volSlider, fsBtn,
+        installedViews += [xdrChip, hdrLabel, rateChip, muteBtn, volSlider, fsBtn, playlistBtn,
                            curLabel, remLabel, bubble, previewCard]
         for v in installedViews { addSubview(v) }
 
@@ -3000,11 +3017,14 @@ final class SPChromeView: NSView, PlayerChromePresenting {
             guard let self else { return }
             if inside { self.glowMove(to: b) } else { self.glowExit(from: b) }
         }
+        previousBtn.onHoverChanged = handler
         playBtn.onHoverChanged = handler
+        nextBtn.onHoverChanged = handler
         backBtn.onHoverChanged = handler
         fwdBtn.onHoverChanged = handler
         muteBtn.onHoverChanged = handler
         fsBtn.onHoverChanged = handler
+        playlistBtn.onHoverChanged = handler
     }
 
     private func glowSet(_ g: CALayer, frame: CGRect) {
@@ -3046,14 +3066,15 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     }
 
     private func glowMove(to b: NSButton) {
+        guard b.isEnabled else { return }
         let target = b.frame // Buttons use chrome coordinates directly.
         let now = ProcessInfo.processInfo.systemUptime
         // Treat an enter within 0.25 seconds of exit as a handoff.
         let prev = glowButton ?? ((now - lastGlowExit < 0.25) ? lastGlowButton : nil)
         glowButton = b
-        let trio: [NSButton] = [playBtn, backBtn, fwdBtn]
+        let playbackButtons: [NSButton] = [previousBtn, playBtn, nextBtn, backBtn, fwdBtn]
         if let prev, prev !== b, let g = activeGlow,
-           trio.contains(where: { $0 === prev }), trio.contains(where: { $0 === b }) {
+           playbackButtons.contains(where: { $0 === prev }), playbackButtons.contains(where: { $0 === b }) {
             glowSlide(g, to: target, duration: 0.17)
             return
         }
@@ -3234,25 +3255,17 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         endHover(animated: false)
         glowReset()
 
-        let colW = min(SPM.maxW, bounds.width - SPM.side * 2)
+        let colW = max(0, min(SPM.maxW, bounds.width - SPM.side * 2))
         let colX = (bounds.width - colW) / 2
 
-        let byC = SPM.bot + SPM.btnRow / 2
-        var x = colX
-        playBtn.frame = NSRect(x: x, y: byC - SPM.btnMain / 2, width: SPM.btnMain, height: SPM.btnMain)
-        turboRing.position = CGPoint(x: playBtn.frame.midX, y: playBtn.frame.midY)
-        x = playBtn.frame.maxX + SPM.gapIn
-        backBtn.frame = NSRect(x: x, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-        x = backBtn.frame.maxX + SPM.gapIn
-        fwdBtn.frame = NSRect(x: x, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-
-        layoutRightControls()
+        layoutControlRow()
 
         let ty = SPM.bot + SPM.btnRow + SPM.gapRT
-        curLabel.frame = NSRect(x: colX, y: ty + 2, width: SPM.timeW, height: 18)
-        remLabel.frame = NSRect(x: colX + colW - SPM.timeW, y: ty + 2, width: SPM.timeW, height: 18)
+        let timeWidth = min(SPM.timeW, max(0, (colW - 2 * SPM.gapTT) / 3))
+        curLabel.frame = NSRect(x: colX, y: ty + 2, width: timeWidth, height: 18)
+        remLabel.frame = NSRect(x: colX + colW - timeWidth, y: ty + 2, width: timeWidth, height: 18)
         track.frame = NSRect(x: curLabel.frame.maxX + SPM.gapTT, y: ty,
-                             width: remLabel.frame.minX - SPM.gapTT - curLabel.frame.maxX - SPM.gapTT,
+                             width: max(0, colW - 2 * timeWidth - 2 * SPM.gapTT),
                              height: SPM.trackRow)
     }
 
@@ -3290,9 +3303,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     // Only window width and the build's feature set determine compactness;
     // switching media, toggling an enhancement or updating FPS cannot hide it.
     private func regularControlsWidth() -> CGFloat {
-        let playbackWidth = SPM.btnMain + 2 * SPM.btnAux + 2 * SPM.gapIn
-        let transportWidth = 2 * SPM.btnAux + 2 * SPM.gapBtw
-            + volSlider.regularVisualWidth + SPM.gapIn + regularRateWidth
+        let playbackWidth = SPM.btnMain + 4 * SPM.btnAux + 5 * SPM.gapIn
+        let transportWidth = 3 * SPM.btnAux + 2 * SPM.gapBtw
+            + volSlider.regularVisualWidth + 2 * SPM.gapIn + regularRateWidth
         var featureWidth = SPM.gapIn + regularXDRWidth + SPM.gapBtw + hdrLabelSize.width
         if SPFeatures.enhancements {
             featureWidth += SPM.flexibleChipMinW + SPM.gapIn
@@ -3300,32 +3313,65 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         return playbackWidth + SPM.gapBtw + transportWidth + featureWidth
     }
 
-    private func layoutRightControls(animateVolume: Bool = false) {
-        let colW = min(SPM.maxW, bounds.width - SPM.side * 2)
+    private func layoutControlRow(animateVolume: Bool = false) {
+        let colW = max(0, min(SPM.maxW, bounds.width - SPM.side * 2))
         let colX = (bounds.width - colW) / 2
         let byC = SPM.bot + SPM.btnRow / 2
         let compactControls = colW < regularControlsWidth()
+        let groupGap = compactControls ? SPM.gapIn / 2 : SPM.gapBtw
+        let innerGap = compactControls ? SPM.gapIn / 2 : SPM.gapIn
         motionCompact = compactControls
         // Reserve both tracks even in compact layouts to keep geometry stable.
         volSlider.setCompact(compactControls)
-        volSlider.isHidden = false
+        let navigationWidth = SPM.btnMain + 2 * SPM.btnAux + 2 * innerGap
+        let available = colW - navigationWidth - innerGap
+        let windowControlsWidth = 2 * SPM.btnAux + innerGap
+        let muteControlsWidth = windowControlsWidth + SPM.btnAux + groupGap
+        let volumeControlsWidth = muteControlsWidth + volSlider.preferredVisualWidth + innerGap
+        let seekWidth = 2 * SPM.btnAux + 3 * innerGap
+        let showSeek = available >= volumeControlsWidth + seekWidth
+        let showRate = available >= volumeControlsWidth + seekWidth + regularRateWidth + groupGap
+
+        var x = colX
+        for (button, size, trailingGap) in [(previousBtn as NSButton, SPM.btnAux, innerGap),
+                                            (playBtn, SPM.btnMain, innerGap),
+                                            (nextBtn, SPM.btnAux, 2 * innerGap),
+                                            (backBtn, SPM.btnAux, innerGap),
+                                            (fwdBtn, SPM.btnAux, 0)] {
+            button.frame = NSRect(x: x, y: byC - size / 2, width: size, height: size)
+            x += size + trailingGap
+        }
+        turboRing.position = CGPoint(x: playBtn.frame.midX, y: playBtn.frame.midY)
+        backBtn.isHidden = !showSeek
+        fwdBtn.isHidden = !showSeek
+
         if SPFeatures.enhancements {
             motionChip.isHidden = compactControls
         }
         xdrChip.isHidden = compactControls
         hdrLabel.isHidden = compactControls || latestHDRDescription == nil
+        playlistBtn.isHidden = available < SPM.btnAux
+        fsBtn.isHidden = available < windowControlsWidth
+        muteBtn.isHidden = available < muteControlsWidth
+        volSlider.isHidden = available < volumeControlsWidth
+        rateChip.isHidden = !showRate
         var rx = colX + colW
+        playlistBtn.frame = NSRect(x: rx - SPM.btnAux, y: byC - SPM.btnAux / 2,
+                                   width: SPM.btnAux, height: SPM.btnAux)
+        rx = playlistBtn.frame.minX - innerGap
         fsBtn.frame = NSRect(x: rx - SPM.btnAux, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-        rx = fsBtn.frame.minX - SPM.gapBtw
-        let volumeX = rx - volSlider.preferredVisualWidth
-        let volumeFrame = NSRect(x: volumeX,
-                                 y: byC - volSlider.trackCenterOffset,
-                                 width: volSlider.preferredVisualWidth,
-                                 height: volSlider.preferredVisualHeight)
-        applyVolumeFrame(volumeFrame, animated: animateVolume)
-        rx = volumeX - SPM.gapIn
+        rx = fsBtn.frame.minX - groupGap
+        if !volSlider.isHidden {
+            let volumeX = rx - volSlider.preferredVisualWidth
+            let volumeFrame = NSRect(x: volumeX,
+                                     y: byC - volSlider.trackCenterOffset,
+                                     width: volSlider.preferredVisualWidth,
+                                     height: volSlider.preferredVisualHeight)
+            applyVolumeFrame(volumeFrame, animated: animateVolume)
+            rx = volumeX - innerGap
+        }
         muteBtn.frame = NSRect(x: rx - SPM.btnAux, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-        rx = muteBtn.frame.minX - SPM.gapBtw
+        rx = muteBtn.frame.minX - groupGap
         rateChip.frame = NSRect(x: rx - regularRateWidth, y: byC - 10, width: regularRateWidth, height: 20)
         rx = rateChip.frame.minX - SPM.gapIn
         if !compactControls {
@@ -3470,7 +3516,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         motionPresentation = presentation
         guard !isHidden, turboFrozenMotion == nil else { return }
         applyMotionSmoothingAppearance()
-        layoutRightControls()
+        layoutControlRow()
     }
 
     private func applyMotionSmoothingAppearance() {
@@ -3728,6 +3774,14 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         renderLatestPlaying()
     }
 
+    func setFullscreen(_ fullscreen: Bool) {
+        let title = fullscreen ? L("chrome.fullscreen.exit") : L("chrome.fullscreen.enter")
+        let symbol = fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+        fsBtn.setSymbol(symbol, pointSize: SPM.symAux)
+        fsBtn.toolTip = title
+        fsBtn.setAccessibilityLabel(title)
+    }
+
     func setVolume(pct: Double, muted: Bool) {
         latestVolumePct = pct
         latestMuted = muted
@@ -3747,12 +3801,6 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         endHover(animated: false)
     }
 
-    /// Play the boost invitation after keyboard release when eligible.
-    func playVolumeBoostInvitation() {
-        guard !isHidden else { return }
-        volSlider.playBoostInvitation()
-    }
-
     private func renderLatestPresentation() {
         lampTransitionsSuppressed = true
         defer { lampTransitionsSuppressed = false }
@@ -3763,7 +3811,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         renderLatestHDR()
         applyMotionSmoothingAppearance()
         applyXDRAppearance()
-        layoutRightControls()
+        layoutControlRow()
     }
 
     private func renderLatestTime() {
@@ -3783,9 +3831,29 @@ final class SPChromeView: NSView, PlayerChromePresenting {
 
     private var turboLocked = false
 
+    func setMediaNavigation(previous: Bool, next: Bool) {
+        mediaNavigation = (previous, next)
+        updateMediaNavigationButtons()
+    }
+
+    func setPlaylistVisible(_ visible: Bool) {
+        playlistBtn.setSymbol(visible ? "list.bullet.rectangle.fill" : "list.bullet.rectangle",
+                              pointSize: SPM.symAux)
+    }
+
+    private func updateMediaNavigationButtons() {
+        for (button, available) in [(previousBtn, mediaNavigation.previous), (nextBtn, mediaNavigation.next)] {
+            let enabled = available && !turboLocked
+            button.isEnabled = enabled
+            button.alphaValue = enabled ? 1 : 0.4
+            if !enabled && glowButton === button { glowExit(from: button) }
+        }
+    }
+
     private func setTurboLocked(_ locked: Bool) {
         guard locked != turboLocked else { return }
         turboLocked = locked
+        updateMediaNavigationButtons()
         for b in [backBtn, fwdBtn, rateChip] as [NSButton] {
             b.isEnabled = !locked
             b.alphaValue = locked ? 0.4 : 1
@@ -3795,7 +3863,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         turboFrozenMotion = locked ? motionPresentation : nil
         guard !isHidden else { return }
         applyMotionSmoothingAppearance()
-        if !locked { layoutRightControls() }
+        if !locked { layoutControlRow() }
     }
 
     func setTurboPhase(_ phase: SPTurboPhase) {
@@ -3838,6 +3906,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     private static func fmt(_ t: Double) -> String { SPTimeText.clock(t) }
 
     @objc private func playTapped() { onPlayPause?() }
+    @objc private func previousTapped() { onPreviousMedia?() }
+    @objc private func nextTapped() { onNextMedia?() }
+    @objc private func playlistTapped() { onPlaylist?() }
     // Spin in the direction indicated by the symbol.
     @objc private func backTapped() {
         backBtn.spin(clockwise: false)

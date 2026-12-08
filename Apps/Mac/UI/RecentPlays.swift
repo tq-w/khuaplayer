@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 extension Notification.Name {
@@ -6,7 +7,7 @@ extension Notification.Name {
     static let spRecentPlaysChanged = Notification.Name("sp.recentPlaysChanged")
 }
 
-struct RecentPlay: Codable {
+struct RecentPlay: Codable, Equatable, Sendable {
     let path: String
     let title: String
     var position: Double
@@ -175,6 +176,25 @@ enum RecentPlays {
         guard let data = defaults.data(forKey: key),
               let list = try? JSONDecoder().decode([RecentPlay].self, from: data) else { return [] }
         return list.sorted { $0.lastPlayedAt > $1.lastPlayedAt }
+    }
+
+    /// Called off the main thread. A missing file affects presentation only;
+    /// permission errors and unavailable drives are not evidence of deletion.
+    static func loadVisibleOnWelcome() -> [RecentPlay] {
+        load().filter { entry in
+            guard SPFileAccess.mayWarm(path: entry.path) else { return true }
+            var info = stat()
+            if stat(entry.path, &info) == 0 {
+                return info.st_mode & S_IFMT != S_IFDIR
+            }
+            let error = errno
+            guard error == ENOENT || error == ENOTDIR else { return true }
+            if let location = SPFileAccess.location(ofPath: entry.path),
+               location.kind == .volume || location.kind == .cloud {
+                return !FileManager.default.fileExists(atPath: location.rootPath)
+            }
+            return false
+        }
     }
 
     static func record(path: String, title: String, position: Double, duration: Double,

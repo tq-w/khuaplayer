@@ -1,6 +1,21 @@
 import AppKit
 
 enum MainMenuBuilder {
+    static func rotationItem(target: PlayerViewController? = nil) -> NSMenuItem {
+        let title = L("menu.rotation")
+        let submenu = NSMenu(title: title)
+        for degrees in [0, 90, 180, 270] {
+            let item = NSMenuItem(title: "\(degrees)°",
+                                  action: #selector(PlayerViewController.rotationAction(_:)),
+                                  keyEquivalent: "")
+            item.target = target
+            item.tag = degrees
+            submenu.addItem(item)
+        }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = submenu
+        return item
+    }
 
     static func build(trackMenuDelegate: NSMenuDelegate? = nil) -> NSMenu {
         let mainMenu = NSMenu()
@@ -97,6 +112,12 @@ enum MainMenuBuilder {
         playMenu.addItem(withTitle: L("menu.play.backward5"), action: #selector(PlayerViewController.seekBackwardAction(_:)), keyEquivalent: "")
         playMenu.addItem(withTitle: L("menu.play.forward30"), action: #selector(PlayerViewController.seekForwardBigAction(_:)), keyEquivalent: "")
         playMenu.addItem(withTitle: L("menu.play.backward30"), action: #selector(PlayerViewController.seekBackwardBigAction(_:)), keyEquivalent: "")
+        playMenu.addItem(.separator())
+
+        let playlist = NSMenuItem(title: L("playlist.title"),
+                                  action: #selector(PlayerViewController.togglePlaylistAction(_:)), keyEquivalent: "p")
+        playlist.keyEquivalentModifierMask = [.command, .shift]
+        playMenu.addItem(playlist)
         playMenu.addItem(.separator())
 
         let turboItem = NSMenuItem(title: L("menu.turbo"), action: nil, keyEquivalent: "")
@@ -209,7 +230,6 @@ enum MainMenuBuilder {
         mainMenu.addItem(viewItem)
         let viewMenu = NSMenu(title: L("menu.view"))
         viewItem.submenu = viewMenu
-        viewMenu.addItem(withTitle: L("menu.toggleFullscreen"), action: #selector(PlayerViewController.toggleFullscreenAction(_:)), keyEquivalent: "f")
 
         let aspectItem = NSMenuItem(title: L("menu.aspect"), action: nil, keyEquivalent: "")
         let aspectMenu = NSMenu(title: L("menu.aspect"))
@@ -245,15 +265,7 @@ enum MainMenuBuilder {
         cropMenu.delegate = trackMenuDelegate
         viewMenu.addItem(cropItem)
 
-        let rotItem = NSMenuItem(title: L("menu.rotation"), action: nil, keyEquivalent: "")
-        let rotMenu = NSMenu(title: L("menu.rotation"))
-        for (i, name) in ["0°", "90°", "180°", "270°"].enumerated() {
-            let item = NSMenuItem(title: name, action: #selector(PlayerViewController.rotationAction(_:)), keyEquivalent: "")
-            item.tag = i * 90
-            rotMenu.addItem(item)
-        }
-        rotItem.submenu = rotMenu
-        viewMenu.addItem(rotItem)
+        viewMenu.addItem(rotationItem())
 
         let mirrorItem = NSMenuItem(title: L("menu.mirror"), action: nil, keyEquivalent: "")
         let mirrorMenu = NSMenu(title: L("menu.mirror"))

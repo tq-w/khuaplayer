@@ -61,7 +61,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // The full product name can differ from the short Dock and Finder name.
         let productName = Bundle.main.object(forInfoDictionaryKey: "SPProductName") as? String
             ?? L("app.displayName")
-        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: productName])
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [.applicationName: productName]
+        if let spVersionLabel { options[.applicationVersion] = spVersionLabel }
+        NSApp.orderFrontStandardAboutPanel(options: options)
     }
 
     @MainActor @objc func openDocumentAction(_ sender: Any?) {

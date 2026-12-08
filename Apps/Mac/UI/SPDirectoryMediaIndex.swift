@@ -404,7 +404,7 @@ final class SPDirectoryMediaIndex {
             }
             if name == "." || name == ".." { continue }
             let ext = (name as NSString).pathExtension.lowercased()
-            if mediaExtensions.contains(ext) {
+            if entry.pointee.d_type != UInt8(DT_DIR), mediaExtensions.contains(ext) {
                 mediaFiles.append(directory.appendingPathComponent(name))
             }
             if SPSubtitleAutoload.subtitleExtensions.contains(ext) {

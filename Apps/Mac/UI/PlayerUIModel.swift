@@ -157,7 +157,8 @@ struct PlayerCommandContext: Equatable {
     var duration: Double
     var volumePercent: Double
     var volumeBoostUnlocked: Bool = false
-    var hasMultipleMedia: Bool
+    var canGoToPreviousMedia: Bool
+    var canGoToNextMedia: Bool
     var frameInterpolationAvailable: Bool
     var frameInterpolationRequested: Bool
 
@@ -170,7 +171,7 @@ struct PlayerCommandContext: Equatable {
 
     static let empty = PlayerCommandContext(
         hasMedia: false, position: 0, duration: 0,
-        volumePercent: 100, hasMultipleMedia: false,
+        volumePercent: 100, canGoToPreviousMedia: false, canGoToNextMedia: false,
         frameInterpolationAvailable: false, frameInterpolationRequested: false
     )
 }
@@ -240,8 +241,10 @@ enum PlayerCommandPolicy {
         case .setXDR(let enabled):
             if enabled && !context.xdrAvailable { return nil }
             return .setXDR(enabled)
-        case .previousMedia, .nextMedia:
-            return context.hasMedia && context.hasMultipleMedia ? command : nil
+        case .previousMedia:
+            return context.hasMedia && context.canGoToPreviousMedia ? command : nil
+        case .nextMedia:
+            return context.hasMedia && context.canGoToNextMedia ? command : nil
         default:
             return command
         }
@@ -595,6 +598,68 @@ enum LaunchWindowSize {
             w = (h * aspectW / aspectH).rounded()
         }
         return CGSize(width: w, height: h)
+    }
+}
+
+struct VideoWindowSizing {
+    enum Orientation {
+        case landscape, portrait, square
+
+        init(_ aspect: CGSize) {
+            if aspect.width > aspect.height { self = .landscape }
+            else if aspect.width < aspect.height { self = .portrait }
+            else { self = .square }
+        }
+    }
+
+    private struct Fit {
+        let aspect: CGSize
+        let size: CGSize
+    }
+
+    private var previous: Fit?
+    private var remembered: [Orientation: Fit] = [:]
+
+    var lastAspect: CGSize? { previous?.aspect }
+
+    func hasSameAspect(as aspect: CGSize) -> Bool {
+        previous.map { Self.matches($0.aspect, aspect) } ?? false
+    }
+
+    func changesOrientation(to aspect: CGSize) -> Bool {
+        previous.map { Orientation($0.aspect) != Orientation(aspect) } ?? false
+    }
+
+    func preferredSize(for aspect: CGSize, current: CGSize, initial: CGSize?) -> CGSize {
+        let orientation = Orientation(aspect)
+        let changesOrientation = changesOrientation(to: aspect)
+        let widthOverHeight = aspect.width / aspect.height
+        if initial != nil || changesOrientation, let saved = remembered[orientation] {
+            if Self.matches(saved.aspect, aspect) { return saved.size }
+            if orientation == .landscape {
+                return CGSize(width: saved.size.width, height: saved.size.width / widthOverHeight)
+            }
+            return CGSize(width: saved.size.height * widthOverHeight, height: saved.size.height)
+        }
+        if changesOrientation, let previous {
+            // The first visit to another orientation keeps the previous video height.
+            return CGSize(width: previous.size.height * widthOverHeight, height: previous.size.height)
+        }
+        let reference = initial ?? current
+        if orientation != .landscape {
+            return CGSize(width: reference.height * widthOverHeight, height: reference.height)
+        }
+        return CGSize(width: reference.width, height: reference.width / widthOverHeight)
+    }
+
+    mutating func remember(_ size: CGSize, for aspect: CGSize, preferredSize: CGSize? = nil) {
+        let fit = Fit(aspect: aspect, size: size)
+        previous = fit
+        remembered[Orientation(aspect)] = preferredSize.map { Fit(aspect: aspect, size: $0) } ?? fit
+    }
+
+    private static func matches(_ lhs: CGSize, _ rhs: CGSize) -> Bool {
+        lhs.width * rhs.height == rhs.width * lhs.height
     }
 }
 

@@ -83,6 +83,7 @@ struct SPThumbShared {
     int64_t durationUs = 0;
     int64_t originUs = 0;
     bool remote = false;
+    int64_t fileThumbnailDeadlineUs = 0;
 
     int colorPrimaries = 2, colorTrc = 2, colorSpace = 2, colorRange = 0;
 
@@ -91,6 +92,7 @@ struct SPThumbShared {
 
 static int spThumbInterruptCb(void *opaque) {
     auto *s = (SPThumbShared *)opaque;
+    if (s->fileThumbnailDeadlineUs && spNowUs() >= s->fileThumbnailDeadlineUs) return 1;
     return spthumb::taskInterrupted(s->stop.load(),
                                     s->yieldSeq.load(), s->cbYieldBase.load(),
                                     s->hoverSeq.load(), s->cbHoverBase.load(),
@@ -571,6 +573,7 @@ static NSData *spThumbFirstPacketHint(const AVCodecParameters *par,
               resolvedTargetUs:(int64_t)resolvedTargetUs;
 - (void)_mainNoteResolvedTargetUs:(int64_t)targetUs forKeyUs:(int64_t)keyUs;
 - (void)_lruInsert:(id)image forKeyUs:(int64_t)keyUs;
+- (void)_mainFinishFileThumbnail:(CGImageRef _Nullable)image;
 @end
 
 static bool spThumbDustColor(CGImageRef cg, float *hue, float *sat, float *luma);
@@ -640,6 +643,8 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
     int hdrTrc = 0;
     sp::VideoOrientation orient; // container display matrix, baked into each image
     bool opened = false, openFailed = false, decoderFailed = false;
+    const bool singleImage = sh->fileThumbnailDeadlineUs > 0;
+    CGImageRef fileThumbnail = nullptr;
     bool planBuilt = false;
     std::vector<int64_t> keyAbsUs;
     std::vector<int64_t> plan;
@@ -671,7 +676,8 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
         sh->cbCancelBase.store(claim.cancelBase);
 
         auto interrupted = [&] {
-            return spthumb::taskInterrupted(sh->stop.load(),
+            return (singleImage && spNowUs() >= sh->fileThumbnailDeadlineUs) ||
+                spthumb::taskInterrupted(sh->stop.load(),
                 sh->yieldSeq.load(), claim.yieldBase,
                 sh->hoverSeq.load(), kImmuneBase,
                 sh->cancelSeq.load(), claim.cancelBase);
@@ -701,6 +707,29 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
             if (interrupted()) {
                 avformat_close_input(&c);
                 return SPThumbOpenResult::Preempted;
+            }
+        }
+
+        if (singleImage) {
+            bool needsStreamInfo = c->nb_streams == 0;
+            for (unsigned i = 0; i < c->nb_streams; ++i) {
+                const auto *parameters = c->streams[i]->codecpar;
+                if (parameters->codec_type == AVMEDIA_TYPE_VIDEO &&
+                    (parameters->width <= 0 || parameters->height <= 0)) {
+                    needsStreamInfo = true;
+                    break;
+                }
+            }
+            if (needsStreamInfo) {
+                // TS and some elementary streams expose dimensions only after
+                // parsing packets. File previews have no prepared playback metadata.
+                c->probesize = 2 * 1024 * 1024;
+                c->max_analyze_duration = 1500000;
+                (void)avformat_find_stream_info(c, nullptr);
+                if (interrupted()) {
+                    avformat_close_input(&c);
+                    return SPThumbOpenResult::Preempted;
+                }
             }
         }
 
@@ -753,6 +782,15 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
             if (matched && sh->videoPar && (par->extradata_size == 0 || par->width <= 0)) {
                 avcodec_parameters_copy(par, sh->videoPar);
             }
+            if (singleImage) {
+                if (const auto *cfg = sp::doviConfig(par)) {
+                    const int profile = cfg->dv_profile;
+                    const int compatibility = cfg->dv_bl_signal_compatibility_id;
+                    sh->doviIPT = profile == 5 || ((profile == 10 || profile == 20) && compatibility == 0);
+                    sp::doviFillBaseColor(profile, compatibility, sh->colorPrimaries,
+                                          sh->colorTrc, sh->colorSpace, sh->colorRange);
+                }
+            }
 
             if (par->color_primaries == AVCOL_PRI_UNSPECIFIED &&
                 sh->colorPrimaries != 0 && sh->colorPrimaries != 2)
@@ -783,7 +821,7 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
         AVStream *st = ctx->streams[vs];
         indexTrusted = spthumb::spThumbIndexTrustworthy(c->iformat ? c->iformat->name : nullptr);
 
-        if (indexTrusted && keyAbsUs.empty()) {
+        if (!singleImage && indexTrusted && keyAbsUs.empty()) {
             if (avformat_index_get_entries_count(st) < 16 && sh->durationUs > 0) {
                 int64_t midTs = av_rescale_q(sh->originUs + sh->durationUs / 2,
                                              AV_TIME_BASE_Q, st->time_base);
@@ -813,9 +851,21 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
 
         int64_t dur = sh->durationUs;
         if (dur <= 0 && ctx->duration > 0) dur = ctx->duration;
+        if (singleImage) {
+            sh->durationUs = dur;
+            if (st->start_time != AV_NOPTS_VALUE) {
+                sh->originUs = av_rescale_q(st->start_time, st->time_base, AV_TIME_BASE_Q);
+            } else if (ctx->start_time != AV_NOPTS_VALUE) {
+                sh->originUs = ctx->start_time;
+            }
+        }
         if (!indexTrusted) {
             const int64_t size = ctx->pb ? avio_size(ctx->pb) : 0;
             tsLim = sp::spThumbTsRapLimits(size > 0 && dur > 0 ? size * 1000000 / dur : 0);
+        }
+        if (singleImage) {
+            opened = true;
+            return SPThumbOpenResult::Ready;
         }
         int maxSweep = sh->remote ? 60 : 120;
 #if !SP_APP_STORE
@@ -890,7 +940,8 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
         sh->cbHoverBase.store(claim.hoverBase);
         sh->cbCancelBase.store(claim.cancelBase);
         auto interrupted = [&] {
-            return spthumb::taskInterrupted(sh->stop.load(),
+            return (singleImage && spNowUs() >= sh->fileThumbnailDeadlineUs) ||
+                spthumb::taskInterrupted(sh->stop.load(),
                 sh->yieldSeq.load(), claim.yieldBase,
                 sh->hoverSeq.load(), claim.hoverBase,
                 sh->cancelSeq.load(), claim.cancelBase);
@@ -1076,7 +1127,9 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
             av_packet_free(&pkt);
             return r;
         };
-        if (indexTrusted) {
+        if (singleImage && absTargetUs == sh->originUs) {
+            if (!readAndFeed()) { if (dec) [dec flush]; return -1; }
+        } else if (indexTrusted) {
 
             int64_t ts = av_rescale_q(absTargetUs, AV_TIME_BASE_Q, st->time_base);
             flushPackets();
@@ -1213,6 +1266,14 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
             cg = spThumbRenderCG(ciCtx, srgb, out.pixelBuffer, hdrTrc, &isHEIC, sh->logId,
                 sp::doviMappingSupported(st->codecpar) ? st->codecpar->sample_aspect_ratio : AVRational{1,1},
                 orient);
+        }
+
+        if (singleImage) {
+            if (doviState.dualLayer) CVBufferRemoveAttachment(out.pixelBuffer,kSPDoviEnhancementFrame);
+            CVPixelBufferRelease(out.pixelBuffer);
+            [dec flush];
+            fileThumbnail = cg;
+            return cg ? 1 : 0;
         }
 
         int64_t tPublishUs = 0;
@@ -1404,12 +1465,39 @@ static void spThumbWorkerMain(std::shared_ptr<SPThumbShared> sh,
             }
         }
 
-        spThumbApplyIOTier(spthumb::ioTierForClaim(claim.kind, sh->remote),
-                           claim.kind == SPThumbTaskKind::Hover);
+        spThumbApplyIOTier(singleImage ? spthumb::SPThumbIOTier::Utility
+                                      : spthumb::ioTierForClaim(claim.kind, sh->remote),
+                           claim.kind == SPThumbTaskKind::Hover && !singleImage);
 
         if (claim.kind == SPThumbTaskKind::Hover) {
 
             const SPThumbOpenResult o = ensureOpen(claim);
+            if (singleImage) {
+                if (o == SPThumbOpenResult::Ready) {
+                    const int64_t offset = std::clamp<int64_t>(sh->durationUs / 8, 0, 8000000);
+                    claim.targetAbsUs = sh->originUs + offset;
+                    const int result = genThumb(claim);
+                    if (result == 0 && offset > 0) {
+                        AVStream *stream = ctx->streams[vs];
+                        const int64_t start = av_rescale_q(sh->originUs, AV_TIME_BASE_Q, stream->time_base);
+                        if (avformat_seek_file(ctx, vs, INT64_MIN, start, start, 0) >= 0 ||
+                            av_seek_frame(ctx, -1, 0, AVSEEK_FLAG_BYTE) >= 0) {
+                            claim.targetAbsUs = sh->originUs;
+                            genThumb(claim);
+                        }
+                    }
+                }
+                if (!sh->stop.load()) {
+                    id image = fileThumbnail ? CFBridgingRelease(fileThumbnail) : nil;
+                    __weak SPTimelineThumbnailer *target = weakSelf;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [target _mainFinishFileThumbnail:(__bridge CGImageRef)image];
+                    });
+                } else if (fileThumbnail) {
+                    CGImageRelease(fileThumbnail);
+                }
+                break;
+            }
             int r = 0;
             if (o == SPThumbOpenResult::Preempted) {
 
@@ -1577,6 +1665,7 @@ static bool spThumbDustColor(CGImageRef cg, float *hue, float *sat, float *luma)
     SPThumbIdleProbe _idleProbe;
     SPThumbSeekBusyProbe _seekBusyProbe;
     void (^_onUpdate)(void);
+    void (^_fileThumbnailCompletion)(CGImageRef _Nullable);
     BOOL _workerStarted;
 
     std::map<int64_t, NSData *> _encodedByKeyUs;
@@ -1595,6 +1684,26 @@ static bool spThumbDustColor(CGImageRef cg, float *hue, float *sat, float *luma)
     uint64_t _dustGen;
     SPThumbDustSnapshot *_dustSnapCache;
     uint64_t _dustSnapCacheGen;
+}
+
++ (SPTimelineThumbnailer *)thumbnailForFile:(NSURL *)url
+                                completion:(void (^)(CGImageRef _Nullable))completion {
+    SPTimelineThumbnailer *request = [[self alloc] initWithPath:url.path
+        durationUs:0 timelineOriginUs:0 remoteVolume:NO
+        colorPrimaries:2 colorTrc:2 colorSpace:2 colorRange:0
+        videoParams:nullptr videoStreamIndex:-1 videoStreamId:0 doviIPT:NO
+        idleProbe:^BOOL { return NO; } seekBusyProbe:nil onUpdate:^{}];
+    request->_shared->fileThumbnailDeadlineUs = spNowUs() + 4000000;
+    request->_fileThumbnailCompletion = [completion copy];
+    [request requestPreviewAt:0];
+    return request;
+}
+
+- (void)_mainFinishFileThumbnail:(CGImageRef _Nullable)image {
+    if (!_shared || _shared->stop.load()) return;
+    void (^completion)(CGImageRef _Nullable) = _fileThumbnailCompletion;
+    _fileThumbnailCompletion = nil;
+    if (completion) completion(image);
 }
 
 - (void)setSpLogId:(unsigned)spLogId {
@@ -1917,6 +2026,7 @@ static bool spThumbDustColor(CGImageRef cg, float *hue, float *sat, float *luma)
     }
     sh->cv.notify_all();
     _shared.reset();
+    _fileThumbnailCompletion = nil;
     _encodedByKeyUs.clear();
     _encodedBytes = 0;
     _coveredByKeyUs.clear();

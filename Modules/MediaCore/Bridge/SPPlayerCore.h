@@ -137,9 +137,8 @@ NS_SWIFT_UI_ACTOR
 - (void)seekTo:(double)seconds;
 // precise=NO performs a coarse seek that completes when the selected keyframe is
 // displayed (~20 ms, independent of GOP duration) instead of decoding forward
-// to the exact target. Timeline clicks and drags intentionally stop at that
-// keyframe. Repeated arrow-key seeks show intermediate keyframes; the UI issues
-// one precise seek when the key is released.
+// to the exact target. The timeline uses coarse seeks while dragging and
+// precise seeks for single clicks. Arrow-key seeks show intermediate keyframes.
 - (void)seekTo:(double)seconds precise:(BOOL)precise;
 // forward=YES applies only to coarse seeks and selects the first keyframe after
 // the target. Relative forward steps use it so a GOP longer than the step does

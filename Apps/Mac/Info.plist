@@ -135,6 +135,8 @@
 	<string>Khua generates subtitles from the audio of the media you open. Processing takes place on this Mac.</string>
 	<key>SPProductName</key>
 	<string>Khua Player</string>
+	<key>SPVersionLabel</key>
+	<string>$(KHUA_VERSION_LABEL)</string>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>

@@ -4,6 +4,7 @@
 #import "SPPlayerCore.h"
 #import "SPCaptionAudioReader.h"
 #import "SPCaptionSubtitleReader.h"
+#import "SPTimelineThumbnailer.h"
 
 #ifdef __cplusplus
 extern "C"
