@@ -2,6 +2,20 @@
 
 All notable public releases will be documented here.
 
+## 0.9.0
+
+- Added Blu-ray PGS subtitles: .sup files and tracks embedded in MKV and M2TS
+  videos.
+- Added a Subtitles menu option to turn automatic loading of external subtitles
+  on or off.
+- Better audio/video sync when seeking, changing speed, or opening TS and AVI
+  files, with more reliable resume and recovery from read errors.
+- Fixed audio and frame-rate problems in some MKV, MPEG, and RMVB files.
+- Fixed a crash with some UTF-16 subtitles, subtitles loading for the wrong
+  video, and misplaced ASS subtitles in letterboxed video.
+- More reliable subtitle generation and translation, with audio-language
+  selection and clearer errors.
+
 ## 0.7.0
 
 - Improved Dolby Vision playback, thumbnails, and Motion+ compatibility.

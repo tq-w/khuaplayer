@@ -73,6 +73,8 @@ final class CaptionEngine: @unchecked Sendable {
     // Only the run task mutates engine state. The event snapshot remains locked
     // because the main thread may read it concurrently.
     private var words: [CaptionWord] = []
+
+    private var coveredUntil = -Double.infinity
     /// Completed cells form the contiguous range [0, doneCells).
     private var doneCells = 0
     private var translations: [String: String] = [:]
@@ -295,13 +297,19 @@ final class CaptionEngine: @unchecked Sendable {
             try await runTranslateOnly(cues: cues)
             return
         }
+        // Both linear paths walk the timeline in cells. Without a known duration
+        // there is nothing to walk and the run would end as "no speech found",
+        // blaming the content for a container that does not declare its length.
+        if CaptionScheduler.cellCount(totalSeconds: configuration.durationSeconds) == 0 {
+            throw CaptionUnknownDurationError()
+        }
         if configuration.embeddedSubtitleStream >= 0 {
             try await runEmbeddedTrack()
             return
         }
         // Configuration completes before publication. Open/read use only readerQueue;
         // abort() is the sole cross-thread write and uses the reader's atomic state.
-        nonisolated(unsafe) let r = SPCaptionAudioReader(path: configuration.mediaURL.path,
+        nonisolated(unsafe) var r = SPCaptionAudioReader(path: configuration.mediaURL.path,
                                      audioStreamIndex: Int32(configuration.audioStreamIndex))
         r.timelineOriginUs = configuration.timelineOriginUs
         setReader(r)
@@ -344,8 +352,22 @@ final class CaptionEngine: @unchecked Sendable {
                 firstJob = false
                 let a0 = max(0, job.start - CaptionScheduler.overlapSeconds)
                 let a1 = min(total, job.end + CaptionScheduler.overlapSeconds)
-                let pcmOpt = await readPCM(r, start: a0, duration: a1 - a0, shouldPause: shouldPause)
+                var pcmOpt = await readPCM(r, start: a0, duration: a1 - a0, shouldPause: shouldPause)
                 try checkCancellation()
+                // A network volume or waking disk can fail one read; reopen and read
+                // the same window again instead of discarding the whole run.
+                var readRetries = 0
+                while pcmOpt == nil, readRetries < CaptionServiceGuard.readRetryDelays.count,
+                      CaptionServiceGuard.isTransientRead(r.lastError) {
+                    if spDebugEnabled { NSLog("[Captions] 读取失败（%@），重开后重读本窗", r.lastError?.localizedDescription ?? "") }
+                    try await CaptionServiceGuard.pauseBeforeReadRetry(readRetries)
+                    readRetries += 1
+                    try checkCancellation()
+                    r = await reopenAudioReader()
+                    try checkCancellation()
+                    pcmOpt = await readPCM(r, start: a0, duration: a1 - a0, shouldPause: shouldPause)
+                    try checkCancellation()
+                }
                 guard var pcm = pcmOpt else { throw readError(r.lastError) }
                 // Empty non-nil data is a valid EOF or empty interval, not a read failure.
             // Do not manufacture input by padding silence past the real stream end.
@@ -356,16 +378,18 @@ final class CaptionEngine: @unchecked Sendable {
                         try? pcm.write(to: URL(fileURLWithPath: dir).appendingPathComponent(String(format: "job_%06.1f.s16", a0)))
                     }
 #endif
-                    let segs = try await transcriber.transcribe(pcm16k: pcm, startSeconds: a0, segmentBase: nextSegment)
+                    let segs = try await transcriber.transcribeReliably(pcm16k: pcm, startSeconds: a0, segmentBase: nextSegment)
                     try checkCancellation()
                     nextSegment += segs.count
                     var added: [CaptionWord] = []
-                    for s in segs where CaptionScheduler.owns(job: job, segmentStart: s.start, segmentEnd: s.end) {
+                    for s in segs where CaptionScheduler.ownsAtEnd(job: job, segmentStart: s.start, segmentEnd: s.end) {
                         for var w in s.words {
                             guard w.start.isFinite, w.end.isFinite else { continue }
                             w.end = min(w.end, a1)
                             w.start = max(a0, w.start)
-                            guard w.end > w.start else { continue }
+                            guard w.end > w.start,
+                                  CaptionScheduler.continues(wordStart: w.start, wordEnd: w.end,
+                                                             coveredUntil: coveredUntil) else { continue }
                             added.append(w)
                         }
                     }
@@ -375,6 +399,8 @@ final class CaptionEngine: @unchecked Sendable {
                               Double(pcm.count / 2) / 16000, segs.count, added.count)
                     }
                     words.append(contentsOf: added)
+
+                    if let last = added.map(\.end).max() { coveredUntil = max(coveredUntil, last) }
                 }
                 doneCells = job.cells.upperBound
                 // Even an empty final window releases the cue held behind the frontier margin.
@@ -400,6 +426,20 @@ final class CaptionEngine: @unchecked Sendable {
     /// Completed media time at the contiguous frontier.
     private func doneSeconds(_ total: Double) -> Double {
         min(total, Double(doneCells) * CaptionScheduler.cellSeconds)
+    }
+
+    /// A fresh reader on the same file, installed for abort. An open failure is
+    /// left in its lastError for the caller's retry decision.
+    private func reopenAudioReader() async -> SPCaptionAudioReader {
+        nonisolated(unsafe) let fresh = SPCaptionAudioReader(path: configuration.mediaURL.path,
+                                                             audioStreamIndex: Int32(configuration.audioStreamIndex))
+        fresh.timelineOriginUs = configuration.timelineOriginUs
+        setReader(fresh)
+        let pause = shouldPause
+        _ = await withCheckedContinuation { cont in
+            readerQueue.async { cont.resume(returning: fresh.open(shouldPause: pause)) }
+        }
+        return fresh
     }
 
     private func readPCM(_ r: SPCaptionAudioReader, start: Double, duration: Double,
@@ -438,9 +478,9 @@ final class CaptionEngine: @unchecked Sendable {
     private func commit(translator: CaptionTranslator?) async throws {
         let total = configuration.durationSeconds
         let (sentences, segmentedCues) = CaptionSegmenter.segment(words, policy: policy)
-        // Window ownership is based on segment midpoints, so an overlapping
-        // segment received later can start earlier than the last appended cue.
-        // Sort only the display view; sentence membership/word order stay intact.
+        // Words are appended in timeline order (each window continues after the
+        // previous one's last word); sorting the display view is a cheap guard
+        // that leaves sentence membership and word order intact.
         let cues = segmentedCues.sorted { $0.start < $1.start }
         // The next ASR input starts overlapSeconds before this frontier. Hold
         // that tail until the next window, including any minimum-duration
@@ -497,7 +537,7 @@ final class CaptionEngine: @unchecked Sendable {
     private func runEmbeddedTrack() async throws {
         guard let target = configuration.targetLanguage else { throw CaptionTranslator.TranslatorError.unsupported }
         // Use the same serial-queue and atomic-abort contract as the audio reader.
-        nonisolated(unsafe) let sr = SPCaptionSubtitleReader(path: configuration.mediaURL.path,
+        nonisolated(unsafe) var sr = SPCaptionSubtitleReader(path: configuration.mediaURL.path,
                                          subtitleStreamIndex: Int32(configuration.embeddedSubtitleStream))
         sr.timelineOriginUs = configuration.timelineOriginUs
         let cancelled = lock.withLock { subtitleReader = sr; return stopped }
@@ -514,6 +554,17 @@ final class CaptionEngine: @unchecked Sendable {
         try checkCancellation()
         let total = configuration.durationSeconds
         let cellCount = CaptionScheduler.cellCount(totalSeconds: total)
+        func readWindow(_ reader: SPCaptionSubtitleReader, _ job: CaptionJob) async -> [CaptionSRT.ParsedCue]? {
+            nonisolated(unsafe) let current = reader
+            return await withCheckedContinuation { cont in
+                readerQueue.async {
+                    let raw = current.readCues(fromSeconds: job.start, durationSeconds: job.end - job.start, shouldPause: pause)
+                    cont.resume(returning: raw?.map {
+                        CaptionSRT.ParsedCue(start: $0.start, end: $0.end, text: CaptionSRT.cleanSubtitleText($0.text))
+                    })
+                }
+            }
+        }
         var cues: [CaptionSRT.ParsedCue] = []
         var seen: Set<String> = []
         report(0, .translating)
@@ -522,15 +573,27 @@ final class CaptionEngine: @unchecked Sendable {
             if !firstJob { try await waitBetweenJobs(remote: false) }
             try checkCancellation()
             firstJob = false
-            let got: [CaptionSRT.ParsedCue]? = await withCheckedContinuation { cont in
-                readerQueue.async {
-                    let raw = sr.readCues(fromSeconds: job.start, durationSeconds: job.end - job.start, shouldPause: pause)
-                    cont.resume(returning: raw?.map {
-                        CaptionSRT.ParsedCue(start: $0.start, end: $0.end, text: CaptionSRT.cleanSubtitleText($0.text))
-                    })
-                }
-            }
+            var got = await readWindow(sr, job)
             try checkCancellation()
+            var readRetries = 0
+            while got == nil, readRetries < CaptionServiceGuard.readRetryDelays.count,
+                  CaptionServiceGuard.isTransientRead(sr.lastError) {
+                try await CaptionServiceGuard.pauseBeforeReadRetry(readRetries)
+                readRetries += 1
+                try checkCancellation()
+                nonisolated(unsafe) let fresh = SPCaptionSubtitleReader(path: configuration.mediaURL.path,
+                                                    subtitleStreamIndex: Int32(configuration.embeddedSubtitleStream))
+                fresh.timelineOriginUs = configuration.timelineOriginUs
+                let cancelled = lock.withLock { subtitleReader = fresh; return stopped }
+                if cancelled { fresh.abort() }
+                _ = await withCheckedContinuation { cont in
+                    readerQueue.async { cont.resume(returning: fresh.open(shouldPause: pause)) }
+                }
+                sr = fresh
+                try checkCancellation()
+                got = await readWindow(sr, job)
+                try checkCancellation()
+            }
             guard let got else { throw readError(sr.lastError) }
             for c in got {
                 let key = "\(Int((c.start * 1000).rounded()))|\(c.text)"
@@ -613,49 +676,6 @@ final class CaptionEngine: @unchecked Sendable {
             report(Double(i) / Double(max(1, texts.count)), .translating)
         }
         try finishRun()
-    }
-
-    // MARK: - Content-based language detection
-
-    /// Sample up to five 60-second intervals from the beginning, independently of
-    /// playback. The at parameter is retained for call compatibility. Nil means
-    /// unrecognized language; read errors and cancellation remain errors.
-    static func detectLanguage(mediaURL: URL, audioStreamIndex: Int, timelineOriginUs: Int64 = 0,
-                               at _: Double, candidates: [Locale],
-                               progress: @escaping @Sendable (Double) -> Void) async throws -> Locale? {
-        try Task.checkCancellation()
-        guard !candidates.isEmpty else { return nil }
-        nonisolated(unsafe) let r = SPCaptionAudioReader(path: mediaURL.path, audioStreamIndex: Int32(audioStreamIndex))
-        r.timelineOriginUs = timelineOriginUs
-        let q = DispatchQueue(label: "dev.khuaplayer.captions.probe", qos: .utility)
-        var fallback: Locale?
-        for attempt in 0..<5 {
-            try Task.checkCancellation()
-            let start = Double(attempt) * 60
-            let pcm: Data? = await withTaskCancellationHandler {
-                await withCheckedContinuation { cont in
-                    q.async {
-                        cont.resume(returning: r.readMonoPCM(fromSeconds: start, durationSeconds: 60,
-                                                             shouldPause: { !CaptionProbeRegistry.idle() }))
-                    }
-                }
-            } onCancel: {
-                r.abort()
-            }
-            try Task.checkCancellation()
-            guard let pcm else {
-                throw r.lastError ?? CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: mediaURL])
-            }
-            if pcm.count < 16000 * 2 * 3 { break }
-            guard let hit = try await CaptionLanguageProbe.detect(pcm16k: pcm, startSeconds: start,
-                                                                  candidates: candidates, progress: progress)
-            else { continue }
-            try Task.checkCancellation()
-            if hit.confidence >= 0.45 { return hit.locale }
-            fallback = fallback ?? hit.locale
-        }
-        try Task.checkCancellation()
-        return fallback
     }
 
 }

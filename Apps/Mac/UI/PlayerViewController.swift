@@ -285,6 +285,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private var activeExternalSubtitleURL: URL?
     private var pendingSubtitleAutoload = false
 
+    private var subtitleAutoloadInFlight = false
+    private var subtitleAutoloadAttempt = 0
+
+    private var subtitleAutoloadDisplacedTrack = -1
+
     private var pendingExternalSubtitleURL: URL?
     private var userTouchedSubtitleSelection = false
 
@@ -1892,6 +1897,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         directoryAutoSubtitleCandidates.removeAll()
         activeExternalSubtitleURL = nil
         pendingSubtitleAutoload = false
+        subtitleAutoloadInFlight = false
         dropPendingExternalSubtitle()
         userTouchedSubtitleSelection = false
 
@@ -2055,6 +2061,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let mediaPath = mediaURL.standardizedFileURL.path
         let videoFileName = mediaURL.lastPathComponent
         let subtitleFileNames = snapshot.subtitleFileNames
+        let mediaFiles = snapshot.mediaFiles
         let directory = snapshot.directory
         let capturedAt = snapshot.capturedAt
 
@@ -2063,6 +2070,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                 videoFileName: videoFileName,
                 candidates: subtitleFileNames,
                 uiLanguage: uiLanguage,
+                siblingMediaFileNames: mediaFiles.map(\.lastPathComponent),
                 shouldCancel: { cancellation.isCancelled })
             guard !cancellation.isCancelled else { return }
             let names = Array(rankedNames.prefix(12))
@@ -2119,21 +2127,33 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     private func maybeRunSubtitleAutoload() {
-        guard pendingSubtitleAutoload, hasMediaSession,
+
+        guard pendingSubtitleAutoload, !subtitleAutoloadInFlight, hasMediaSession,
               let core, core.state == .playing || core.state == .paused,
               !userTouchedSubtitleSelection, activeExternalSubtitleURL == nil,
-              !externalSubtitleCandidates.isEmpty else { return }
+              !externalSubtitleCandidates.isEmpty,
+
+              SPSubtitleSettings.autoloadExternal() else { return }
         pendingSubtitleAutoload = false
         attemptSubtitleAutoload(index: 0)
     }
 
     private func attemptSubtitleAutoload(index: Int) {
-        guard index < externalSubtitleCandidates.count else { return }
-        guard !userTouchedSubtitleSelection else { return }
+        guard index < externalSubtitleCandidates.count,
+              !userTouchedSubtitleSelection,
+              SPSubtitleSettings.autoloadExternal() else { return }
         let gen = playlistScanGeneration
         let url = externalSubtitleCandidates[index]
+        subtitleAutoloadAttempt &+= 1
+        let attempt = subtitleAutoloadAttempt
+        subtitleAutoloadInFlight = true
+
+        subtitleAutoloadDisplacedTrack = core?.currentSubtitleTrackIndex ?? -1
         let accepted = core?.loadSubtitleFile(url.path, silent: true) { [weak self] ok in
-            guard let self, self.playlistScanGeneration == gen else { return }
+
+            guard let self, self.playlistScanGeneration == gen,
+                  self.subtitleAutoloadAttempt == attempt else { return }
+            self.subtitleAutoloadInFlight = false
             if ok {
                 if self.activeExternalSubtitleURL == nil,
                    !self.userTouchedSubtitleSelection {
@@ -2142,15 +2162,44 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                         NSLog("[SubScan] 自动加载: %@", url.lastPathComponent)
                     }
                 }
-            } else {
+            } else if !self.userTouchedSubtitleSelection {
 
                 if let bad = self.externalSubtitleCandidates.firstIndex(of: url) {
                     self.externalSubtitleCandidates.remove(at: bad)
                     self.attemptSubtitleAutoload(index: bad)
                 }
             }
+
+            if !self.subtitleAutoloadInFlight { self.maybeRunSubtitleAutoload() }
         } ?? false
-        if !accepted { return }
+        if !accepted { subtitleAutoloadInFlight = false }
+    }
+
+    func subtitleAutoloadSettingChanged(enabled: Bool) {
+        guard hasMediaSession, !userTouchedSubtitleSelection else { return }
+        if enabled {
+            if !externalSubtitleCandidates.isEmpty { pendingSubtitleAutoload = true }
+            maybeRunSubtitleAutoload()
+            return
+        }
+        let wasInFlight = subtitleAutoloadInFlight
+        guard wasInFlight || activeExternalSubtitleURL != nil else { return }
+        if wasInFlight {
+
+            subtitleAutoloadAttempt &+= 1
+            subtitleAutoloadInFlight = false
+        }
+        activeExternalSubtitleURL = nil
+        pendingSubtitleAutoload = true
+        let displaced = subtitleAutoloadDisplacedTrack
+        if spDebugEnabled {
+            NSLog("[SubScan] 自动加载已关闭%@，撤回到轨 %d", wasInFlight ? "（在途）" : "", displaced)
+        }
+
+        if wasInFlight, displaced >= 0 { core?.selectSubtitleTrack(at: -1) }
+
+        if displaced >= 0 { yieldDirectoryScanToForegroundIO() }
+        core?.selectSubtitleTrack(at: displaced)
     }
 
     private func scheduleDirectoryScanPoll(for generation: UInt64,
@@ -2401,6 +2450,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         directoryAutoSubtitleCandidates.removeAll()
         activeExternalSubtitleURL = nil
         pendingSubtitleAutoload = false
+        subtitleAutoloadInFlight = false
         dropPendingExternalSubtitle()
         userTouchedSubtitleSelection = false
         captionsMediaWillClose()
@@ -2843,6 +2893,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         if state != .opening {
             setIdleHintVisible(false)
         }
+        if (state == .paused || state == .ended),
+           let w = view.window, w.isMiniaturized || !w.occlusionState.contains(.visible) {
+            scheduleQuietOpenPanelPrewarm()
+        }
         if state == .ended {
             persistCompletedResumeState(core)
             scheduleNextMediaAfterEnd()
@@ -2872,6 +2926,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             directoryAutoSubtitleCandidates.removeAll()
             activeExternalSubtitleURL = nil
             pendingSubtitleAutoload = false
+            subtitleAutoloadInFlight = false
             dropPendingExternalSubtitle()
             captionsMediaWillClose()
 
@@ -3780,6 +3835,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             guard quiet, core.state != .opening, !self.turbo.blocksPlaybackControls else { return }
 
             guard !Self.anyPlayerWindowVisible else { return }
+
+            guard !Self.anyPlayerStreaming else { return }
             if Self.dbg {
                 NSLog("[UI] Open panel quiet prewarm: state=%d occluded=%d",
                       core.state.rawValue, !window.occlusionState.contains(.visible) ? 1 : 0)
@@ -3790,6 +3847,14 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
         openPanelQuietPrewarmWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    static var anyPlayerStreaming: Bool {
+        NSApp.windows.contains { w in
+            guard let vc = w.contentViewController as? PlayerViewController,
+                  let state = vc.core?.state else { return false }
+            return state == .playing || state == .opening
+        }
     }
 
     static var anyPlayerWindowVisible: Bool {
@@ -3934,7 +3999,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private func presentSubtitlePanel() {
         guard let window = view.window else { return }
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = ["ass", "ssa", "srt", "vtt"]
+        panel.allowedContentTypes = ["ass", "ssa", "srt", "vtt", "sup"]
             .compactMap { UTType(filenameExtension: $0) }
         panel.allowsMultipleSelection = false
         panel.beginSheetModal(for: window) { [weak self] resp in
@@ -4795,9 +4860,11 @@ extension PlayerViewController {
             core: core, window: window, mediaURL: mediaList[currentMediaIndex],
             audioStreamIndex: core.currentAudioTrackIndex,
             durationSeconds: core.duration, timelineOriginUs: core.timelineOriginUs, playhead: core.position,
-            externalSubtitleFiles: externalSubtitleCandidates,
+
+            externalSubtitleFiles: externalSubtitleCandidates.filter(SPSubtitleAutoload.isTextSubtitleFile),
             embeddedTextTracks: core.subtitleTrackList.compactMap { t in
-                guard let idx = (t["index"] as? NSNumber)?.intValue, let title = t["title"] as? String else { return nil }
+                guard (t["bitmap"] as? Bool) != true,
+                      let idx = (t["index"] as? NSNumber)?.intValue, let title = t["title"] as? String else { return nil }
                 return (index: idx, title: title)
             },
             displayedExternalSubtitle: activeExternalSubtitleURL,

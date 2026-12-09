@@ -2,9 +2,9 @@
 
 # Khua Player
 
-**Fork version `0.7.0-tq-w-fork`** · Apple silicon · macOS 14 or later
+**Fork version `0.9.0-tq-w-fork`** · Apple silicon · macOS 14 or later
 
-This fork starts from [Khua Player 0.7.0](https://github.com/nake13/khuaplayer/tree/v0.7.0),
+This fork starts from [Khua Player 0.9.0](https://github.com/nake13/khuaplayer/tree/v0.9.0),
 a native macOS video player. It adds playlist controls, more predictable window
 behavior, and precise timeline clicks while keeping Khua's native interface.
 
@@ -65,8 +65,10 @@ for feature availability.
 
 - **Broad format support:** MKV, MP4, MOV, WebM, AVI, MPEG-TS, FLV, WMV, and common
   audio formats, with hardware decoding where supported and a bundled fallback.
-- **Subtitles that travel with your video:** embedded and external text subtitles,
-  including subtitle files in the same folder. Khua does not search for or download subtitles.
+- **Subtitles that travel with your video:** embedded and external text subtitles
+  and Blu-ray PGS subtitles (.sup files and tracks in MKV and M2TS). Subtitle
+  files in the same folder load automatically; turn this off in the Subtitles
+  menu. Khua does not search for or download subtitles.
 - **Natural-sounding speed control:** hold Space for Turbo playback, then release
   to return to normal speed. Voices keep their pitch.
 - **Native multichannel audio:** 5.1 and 7.1 output on supported audio devices.
@@ -95,7 +97,7 @@ SDK or later. Clone the fork and install the build tools once:
 ```bash
 git clone https://github.com/tq-w/khuaplayer.git
 cd khuaplayer
-git checkout 0.7.0-tq-w-fork
+git checkout 0.9.0-tq-w-fork
 brew install xcodegen meson ninja cmake pkg-config
 ```
 
@@ -131,9 +133,9 @@ the verified app to `Khua.app` at the repository root; Debug builds leave that
 copy unchanged. Both locations are ignored by Git. Local Release builds are
 still ad-hoc signed, not distribution-ready artifacts.
 
-The About window shows `0.7.0-tq-w-fork`, the same version used by the Git
+The About window shows `0.9.0-tq-w-fork`, the same version used by the Git
 tag. The macOS bundle version field `CFBundleShortVersionString` uses
-`0.7.0` to follow Apple's
+`0.9.0` to follow Apple's
 [numeric version format](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleshortversionstring).
 
 ## Repository scope
